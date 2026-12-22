@@ -19,8 +19,8 @@ use hdmi_hal::time::Timestamp;
 
 use crate::trace::TrainingEvent;
 use crate::training::{
-    ExitError, FallbackReason, FrlStartWait, OnFfeChange, TmdsExit, TrainingConfig, TrainingError,
-    TrainingOutcome,
+    CancelPoint, ExitError, FallbackReason, FrlStartWait, OnFfeChange, TmdsExit, TrainingConfig,
+    TrainingError, TrainingOutcome,
 };
 use crate::types::{
     ClearableUpdateFlags, FfeLevels, FrlConfig, LtpReq, LtpRequests, SourceTestConfig, UpdateFlags,
@@ -32,11 +32,11 @@ use crate::warning::Trained;
 pub const MAX_READS_WITHOUT_PROGRESS: u32 = 1000;
 
 /// The SCDC and PHY operations the link training state machine performs, with the clock and
-/// delay its waits run on.
+/// delay its waits run on and the caller's cancel flag.
 ///
 /// The SCDC methods correspond to [`ScdcClient`](crate::ScdcClient)'s, the PHY methods
 /// to `FrlPhy`'s, and [`now`](Self::now) and [`delay`](Self::delay) to hdmi-hal's `Clock`
-/// and `Delay`; see those traits for what each one does and what implementations must
+/// and `Delay`, and [`cancelled`](Self::cancelled) to its `Cancel`; see those traits for what each one does and what implementations must
 /// guarantee.
 // `async fn` in a public trait does not promise `Send` futures, as in `hdmi-hal-async`'s
 // plain traits. `run`'s future is `Send` whenever the implementation's futures and errors
@@ -79,6 +79,8 @@ pub trait TrainingIo {
     fn now(&self) -> Timestamp;
     /// Waits at least `duration` (`Delay::delay`).
     async fn delay(&mut self, duration: Duration);
+    /// Whether the caller has asked training to stop (`Cancel::is_cancelled`).
+    fn cancelled(&self) -> bool;
 }
 
 /// Runs one training attempt over `rates`, in order, through `io`.
@@ -92,6 +94,11 @@ pub trait TrainingIo {
 /// The outcome comes with the [`TrainingWarning`](crate::TrainingWarning)s the attempt
 /// produced, built from the same events `record` receives.
 ///
+/// A set cancel flag ends the attempt with [`TrainingOutcome::Cancelled`]: at entry with no
+/// I/O, and otherwise before the next read of a wait or before the next rate is configured,
+/// followed by LTS:L unless [`TrainingConfig::exit_to_tmds_on_cancel`] is off. A read
+/// already made is acted on, so an attempt that has seen `FRL_start` succeeds.
+///
 /// On an SCDC or PHY error, `run` performs LTS:L before returning, unless
 /// [`TrainingConfig::exit_to_tmds_on_error`] is off; the returned [`TrainingError`] says
 /// whether FRL is off at both ends.
@@ -102,11 +109,12 @@ pub fn run<Io: TrainingIo, F: FnMut(TrainingEvent)>(
     rates: &[HdmiForumFrl],
     config: &TrainingConfig,
     record: &mut F,
-) -> impl Future<Output = Result<Trained, Error<Io>>> {
+) -> impl Future<Output = Result<Done<Io>, Error<Io>>> {
     Machine { io }.run(rates, config, record)
 }
 
 type Error<Io> = TrainingError<<Io as TrainingIo>::ScdcError, <Io as TrainingIo>::PhyError>;
+type Done<Io> = Trained<<Io as TrainingIo>::ScdcError, <Io as TrainingIo>::PhyError>;
 
 /// An SCDC or PHY error, before LTS:L has run.
 enum Fault<ScdcErr, PhyErr> {
@@ -315,6 +323,8 @@ enum State {
     Fallback(FallbackReason),
     /// The `FLT_no_timeout` cap ran out: the link is left as it is.
     Hold,
+    /// The caller's cancel flag was seen.
+    Cancelled(CancelPoint),
 }
 
 /// How the states end, before LTS:L.
@@ -322,6 +332,7 @@ enum End {
     Success(HdmiForumFrl),
     Fallback(FallbackReason),
     Hold(HdmiForumFrl),
+    Cancelled(CancelPoint),
 }
 
 /// The state of one call to `train`.
@@ -441,16 +452,16 @@ impl Wait {
 /// A plain struct read between the attempt's steps, not state shared with a long-lived
 /// closure: a `Cell` shared that way would make the attempt's future not `Send`, so it
 /// could not run on a multi-threaded executor.
-struct Observer<'a, F> {
+struct Observer<'a, F, ScdcErr, PhyErr> {
     /// Collects the warnings while the attempt runs; the outcome is set at the end.
-    trained: Trained,
+    trained: Trained<ScdcErr, PhyErr>,
     /// The sink's `FLT_no_timeout` as last read, as the states hold it: an error under
     /// test does not take the link out of FRL.
     under_test: bool,
     record: &'a mut F,
 }
 
-impl<F: FnMut(TrainingEvent)> Observer<'_, F> {
+impl<F: FnMut(TrainingEvent), ScdcErr, PhyErr> Observer<'_, F, ScdcErr, PhyErr> {
     fn observe(&mut self, event: TrainingEvent) {
         if let TrainingEvent::SourceTestConfigRead { config } = event {
             self.under_test = config.flt_no_timeout;
@@ -474,13 +485,20 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         rates: &[HdmiForumFrl],
         config: &TrainingConfig,
         record: &mut F,
-    ) -> Result<Trained, Error<Io>> {
+    ) -> Result<Done<Io>, Error<Io>> {
         if let Some((index, &rate)) = invalid_rate(rates) {
             return Err(TrainingError::InvalidRates { index, rate });
         }
         let Some((&rate, lower)) = rates.split_first() else {
             return Err(TrainingError::NoRates);
         };
+        // A flag already set means nothing is touched, LTS:L included.
+        if self.io.cancelled() {
+            return Ok(Trained::new(TrainingOutcome::Cancelled {
+                at: CancelPoint::Entry,
+                exit: TmdsExit::Skipped,
+            }));
+        }
         let mut observer = Observer {
             trained: Trained::new(TrainingOutcome::FallbackRequired {
                 reason: FallbackReason::RatesExhausted,
@@ -496,6 +514,22 @@ impl<Io: TrainingIo> Machine<'_, Io> {
             Ok(End::Success(achieved_rate)) => TrainingOutcome::Success { achieved_rate },
             // Under FLT_no_timeout the test equipment is in control: no LTS:L.
             Ok(End::Hold(rate)) => TrainingOutcome::NoTimeoutHold { rate },
+            // The caller's own request: LTS:L under FLT_no_timeout too, and a failure of
+            // it (an unplugged sink) is part of the outcome, not an error.
+            Ok(End::Cancelled(at)) => {
+                let exit = if !config.exit_to_tmds_on_cancel {
+                    TmdsExit::Skipped
+                } else {
+                    match self
+                        .exit_to_tmds(&mut |event| observer.observe(event))
+                        .await
+                    {
+                        Ok(()) => TmdsExit::Exited,
+                        Err(error) => TmdsExit::Failed(error),
+                    }
+                };
+                TrainingOutcome::Cancelled { at, exit }
+            }
             Ok(End::Fallback(reason)) => {
                 match self
                     .exit_to_tmds(&mut |event| observer.observe(event))
@@ -551,6 +585,9 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         loop {
             state = match state {
                 State::Prepare => self.prepare(&mut attempt, config, record).await?,
+                State::ConfigureRate if self.io.cancelled() => {
+                    State::Cancelled(CancelPoint::BeforeRate(attempt.rate))
+                }
                 State::ConfigureRate => {
                     self.configure_rate(&attempt, config, record).await?;
                     State::Train
@@ -567,6 +604,7 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                 State::Success => return Ok(End::Success(attempt.rate)),
                 State::Fallback(reason) => return Ok(End::Fallback(reason)),
                 State::Hold => return Ok(End::Hold(attempt.rate)),
+                State::Cancelled(at) => return Ok(End::Cancelled(at)),
             };
         }
     }
@@ -590,6 +628,9 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         let mut wait = Wait::new(self.io.now());
         let mut polls: u32 = 0;
         loop {
+            if self.io.cancelled() {
+                return Ok(State::Cancelled(CancelPoint::FltReady));
+            }
             let sample = wait.sample(self.io.now(), limit);
             let ready = self.io.read_flt_ready().await.map_err(Fault::Scdc)?;
             polls = polls.saturating_add(1);
@@ -656,6 +697,9 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         let mut wait = Wait::new(self.io.now());
         let mut polls: u32 = 0;
         loop {
+            if self.io.cancelled() {
+                return Ok(State::Cancelled(CancelPoint::Training(attempt.rate)));
+            }
             // Recomputed on every read: a tester can set or clear FLT_no_timeout here.
             let limit = attempt.limit(config, Some(config.ltp_timeout));
             let sample = wait.sample(self.io.now(), limit);
@@ -742,6 +786,9 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         let mut wait = Wait::new(self.io.now());
         let mut polls: u32 = 0;
         loop {
+            if self.io.cancelled() {
+                return Ok(State::Cancelled(CancelPoint::FrlStart(attempt.rate)));
+            }
             let limit = attempt.limit(config, config.frl_start.limit());
             let sample = wait.sample(self.io.now(), limit);
             let was_no_timeout = attempt.no_timeout;

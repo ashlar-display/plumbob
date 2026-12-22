@@ -31,8 +31,8 @@ mod warning;
 
 pub use scdc::ScdcClient;
 pub use training::{
-    ExitError, FallbackReason, FrlStartWait, FrlTrainer, OnFfeChange, TmdsExit, TrainingConfig,
-    TrainingError, TrainingOutcome,
+    CancelPoint, ExitError, FallbackReason, FrlStartWait, FrlTrainer, OnFfeChange, TmdsExit,
+    TrainingConfig, TrainingError, TrainingOutcome,
 };
 pub use types::{
     ClearableUpdateFlags, FfeLevels, FrlConfig, LtpReq, LtpRequests, SourceTestConfig, UpdateFlags,
@@ -44,6 +44,8 @@ pub use trace::TrainingEvent;
 /// and `hdmi-hal` so that callers and PHY implementations use the same versions plumbob
 /// does without depending on those crates themselves.
 pub use display_types::cea861::hdmi_forum::HdmiForumFrl;
+/// The cancel flag `FrlTrainer` reads, re-exported from `hdmi-hal`.
+pub use hdmi_hal::cancel::{Cancel, NoCancel};
 pub use hdmi_hal::phy::{
     EqParams, FrlOutput, FrlPhy, LaneEqParams, LanePatterns, LtpPattern, TxFfeLevel,
     TxFfeRestrictions,

@@ -4,6 +4,7 @@ use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
 use display_types::cea861::hdmi_forum::HdmiForumFrl;
+use hdmi_hal::cancel::{Cancel, NoCancel};
 use hdmi_hal::phy::{EqParams, FrlOutput, FrlPhy, LanePatterns};
 use hdmi_hal::time::{Clock, Delay, Timestamp};
 
@@ -38,10 +39,26 @@ pub enum FallbackReason {
     RetrainsExhausted,
 }
 
+/// Where an attempt saw the caller's cancel flag.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelPoint {
+    /// At entry, before any I/O.
+    Entry,
+    /// LTS:2, before a read of `FLT_ready`.
+    FltReady,
+    /// The end of LTS:2 or LTS:4, before this rate was configured.
+    BeforeRate(HdmiForumFrl),
+    /// LTS:3 at this rate, before a read.
+    Training(HdmiForumFrl),
+    /// LTS:P at this rate, before a read.
+    FrlStart(HdmiForumFrl),
+}
+
 /// The result of a training attempt.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrainingOutcome {
+pub enum TrainingOutcome<ScdcErr, PhyErr> {
     /// Training passed and the sink set `FRL_start`. The link is ready at this rate.
     #[non_exhaustive]
     Success {
@@ -64,6 +81,18 @@ pub enum TrainingOutcome {
     NoTimeoutHold {
         /// The rate being trained when the cap ran out.
         rate: HdmiForumFrl,
+    },
+    /// The caller's cancel flag stopped the attempt. Never a failure, so never a
+    /// [`TrainingError`]: an unplugged sink cannot take LTS:L's writes, and `exit` then
+    /// says so.
+    #[non_exhaustive]
+    Cancelled {
+        /// Where the flag was seen.
+        at: CancelPoint,
+        /// The LTS:L that followed, under `FLT_no_timeout` too. [`TmdsExit::Skipped`] for
+        /// a flag seen at entry, before any I/O, and with
+        /// [`TrainingConfig::exit_to_tmds_on_cancel`] off.
+        exit: TmdsExit<ScdcErr, PhyErr>,
     },
 }
 
@@ -123,20 +152,22 @@ pub enum TrainingError<ScdcErr, PhyErr> {
     NoRates,
 }
 
-/// What LTS:L did after an SCDC or PHY error.
+/// What LTS:L did after an SCDC or PHY error, or after a cancel.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TmdsExit<ScdcErr, PhyErr> {
     /// LTS:L ran and every step succeeded: FRL is off at both ends, and the sink is back
     /// in TMDS.
     Exited,
-    /// LTS:L was not run, because [`TrainingConfig::exit_to_tmds_on_error`] is off. Both
-    /// ends are as the error left them.
+    /// LTS:L was not run: after an error, [`TrainingConfig::exit_to_tmds_on_error`] is
+    /// off; after a cancel, the flag was seen at entry or
+    /// [`TrainingConfig::exit_to_tmds_on_cancel`] is off. Both ends are as they were left.
     Skipped,
-    /// LTS:L was not run, because the sink had set `FLT_no_timeout`: under compliance
-    /// test the test equipment is in control, and the source does not leave FRL on its
-    /// own (as with [`TrainingOutcome::NoTimeoutHold`]). Both ends are as the error left
-    /// them; the caller decides whether to call `exit_to_tmds`.
+    /// LTS:L was not run after an error, because the sink had set `FLT_no_timeout`: under
+    /// compliance test the test equipment is in control, and the source does not leave FRL
+    /// on its own (as with [`TrainingOutcome::NoTimeoutHold`]). Both ends are as the error
+    /// left them; the caller decides whether to call `exit_to_tmds`. A cancel is the
+    /// caller's own request, so it is never held.
     HeldUnderTest,
     /// LTS:L ran and at least one step failed.
     Failed(ExitError<ScdcErr, PhyErr>),
@@ -258,6 +289,10 @@ pub struct TrainingConfig {
     /// reports [`TmdsExit::Skipped`]. While the sink sets `FLT_no_timeout` an error never
     /// leads to LTS:L ([`TmdsExit::HeldUnderTest`]).
     pub exit_to_tmds_on_error: bool,
+    /// Whether a cancel is followed by LTS:L, under `FLT_no_timeout` too. Default `true`,
+    /// as most existing drivers turn FRL off at the sink when they take a link down. Turn
+    /// it off to leave the sink and PHY as they are.
+    pub exit_to_tmds_on_cancel: bool,
 }
 
 impl Default for TrainingConfig {
@@ -272,38 +307,62 @@ impl Default for TrainingConfig {
             on_ffe_change: OnFfeChange::Continue,
             max_retrains: 3,
             exit_to_tmds_on_error: true,
+            exit_to_tmds_on_cancel: true,
         }
     }
 }
 
 type Error<C, P> = TrainingError<<C as ScdcClient>::Error, <P as FrlPhy>::Error>;
+type Done<C, P> = Trained<<C as ScdcClient>::Error, <P as FrlPhy>::Error>;
+#[cfg(feature = "alloc")]
+type Traced<C, P> = (Result<Done<C, P>, Error<C, P>>, TrainingTrace);
 
-/// The central training type. Owns an `ScdcClient`, an `FrlPhy`, and the [`Clock`] and
-/// [`Delay`] its waits run on.
+/// The central training type. Owns an `ScdcClient`, an `FrlPhy`, the [`Clock`] and
+/// [`Delay`] its waits run on, and a cancel flag ([`NoCancel`] unless
+/// [`with_cancel`](Self::with_cancel) gives one).
 ///
 /// Reusable across training attempts; use [`into_parts`](Self::into_parts) to recover
 /// the parts when training is finished.
-pub struct FrlTrainer<C, P, K, D> {
+pub struct FrlTrainer<C, P, K, D, X = NoCancel> {
     scdc: C,
     phy: P,
     clock: K,
     delay: D,
+    cancel: X,
 }
 
-impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay> FrlTrainer<C, P, K, D> {
-    /// Constructs a new `FrlTrainer` owning the given parts.
+impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay> FrlTrainer<C, P, K, D, NoCancel> {
+    /// Constructs a new `FrlTrainer` owning the given parts, never cancelled.
     pub fn new(scdc: C, phy: P, clock: K, delay: D) -> Self {
         Self {
             scdc,
             phy,
             clock,
             delay,
+            cancel: NoCancel,
+        }
+    }
+}
+
+impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay, X: Cancel> FrlTrainer<C, P, K, D, X> {
+    /// The same trainer with `cancel` as its cancel flag.
+    ///
+    /// Training reads it at entry, before each read of a wait and before each rate is
+    /// configured, never inside LTS:L, and never clears it: reset it before the next
+    /// attempt. A wall-clock deadline is a `Cancel` over a clock.
+    pub fn with_cancel<X2: Cancel>(self, cancel: X2) -> FrlTrainer<C, P, K, D, X2> {
+        FrlTrainer {
+            scdc: self.scdc,
+            phy: self.phy,
+            clock: self.clock,
+            delay: self.delay,
+            cancel,
         }
     }
 
-    /// Consumes the trainer and returns the SCDC client, PHY, clock and delay.
-    pub fn into_parts(self) -> (C, P, K, D) {
-        (self.scdc, self.phy, self.clock, self.delay)
+    /// Consumes the trainer and returns the SCDC client, PHY, clock, delay and cancel flag.
+    pub fn into_parts(self) -> (C, P, K, D, X) {
+        (self.scdc, self.phy, self.clock, self.delay, self.cancel)
     }
 
     /// The clock the waits are measured on.
@@ -347,6 +406,7 @@ impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay> FrlTrainer<C, P, K, D> {
             phy: &mut self.phy,
             clock: &self.clock,
             delay: &mut self.delay,
+            cancel: &self.cancel,
         };
         block_on(lts::exit_to_tmds(&mut io, &mut |_| {}))
     }
@@ -356,7 +416,7 @@ impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay> FrlTrainer<C, P, K, D> {
         &mut self,
         rate: HdmiForumFrl,
         config: &TrainingConfig,
-    ) -> Result<Trained, Error<C, P>> {
+    ) -> Result<Done<C, P>, Error<C, P>> {
         self.train(&[rate], config)
     }
 
@@ -371,7 +431,7 @@ impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay> FrlTrainer<C, P, K, D> {
         &mut self,
         rates: &[HdmiForumFrl],
         config: &TrainingConfig,
-    ) -> Result<Trained, Error<C, P>> {
+    ) -> Result<Done<C, P>, Error<C, P>> {
         self.train_with_events(rates, config, &mut |_| {})
     }
 
@@ -382,7 +442,7 @@ impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay> FrlTrainer<C, P, K, D> {
         &mut self,
         rate: HdmiForumFrl,
         config: &TrainingConfig,
-    ) -> (Result<Trained, Error<C, P>>, TrainingTrace) {
+    ) -> Traced<C, P> {
         self.train_traced(&[rate], config)
     }
 
@@ -396,7 +456,7 @@ impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay> FrlTrainer<C, P, K, D> {
         &mut self,
         rates: &[HdmiForumFrl],
         config: &TrainingConfig,
-    ) -> (Result<Trained, Error<C, P>>, TrainingTrace) {
+    ) -> Traced<C, P> {
         let mut events = Vec::new();
         let result = self.train_with_events(rates, config, &mut |event| events.push(event));
         (result, TrainingTrace::new(rates.to_vec(), *config, events))
@@ -411,12 +471,13 @@ impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay> FrlTrainer<C, P, K, D> {
         rates: &[HdmiForumFrl],
         config: &TrainingConfig,
         record: &mut F,
-    ) -> Result<Trained, Error<C, P>> {
+    ) -> Result<Done<C, P>, Error<C, P>> {
         let mut io = SyncIo {
             scdc: &mut self.scdc,
             phy: &mut self.phy,
             clock: &self.clock,
             delay: &mut self.delay,
+            cancel: &self.cancel,
         };
         block_on(lts::run(&mut io, rates, config, record))
     }
@@ -424,14 +485,17 @@ impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay> FrlTrainer<C, P, K, D> {
 
 /// [`TrainingIo`] over a sync `ScdcClient`, `FrlPhy`, `Clock` and `Delay`. Each operation
 /// is the sync call itself, so its future is ready the first time it is polled.
-struct SyncIo<'a, C, P, K, D> {
+struct SyncIo<'a, C, P, K, D, X> {
     scdc: &'a mut C,
     phy: &'a mut P,
     clock: &'a K,
     delay: &'a mut D,
+    cancel: &'a X,
 }
 
-impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay> TrainingIo for SyncIo<'_, C, P, K, D> {
+impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay, X: Cancel> TrainingIo
+    for SyncIo<'_, C, P, K, D, X>
+{
     type ScdcError = C::Error;
     type PhyError = P::Error;
 
@@ -485,6 +549,10 @@ impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay> TrainingIo for SyncIo<'_, C, 
 
     async fn delay(&mut self, duration: Duration) {
         self.delay.delay(duration);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
     }
 }
 

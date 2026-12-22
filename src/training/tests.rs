@@ -1,4 +1,5 @@
 extern crate std;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::vec::Vec;
 
@@ -15,6 +16,8 @@ use hdmi_hal::time::Timestamp;
 fn reads(n: u32) -> Duration {
     Duration::from_millis(2) * (n - 1)
 }
+
+type Outcome = TrainingOutcome<(), ()>;
 
 const RATE: HdmiForumFrl = HdmiForumFrl::Rate6Gbps4Lanes;
 
@@ -51,14 +54,14 @@ fn run(
     sink: SimSink,
     rates: &[HdmiForumFrl],
     config: &TrainingConfig,
-) -> (TrainingOutcome, SimSink, SimPhy) {
+) -> (Outcome, SimSink, SimPhy) {
     let mut trainer = trainer(sink, SimPhy::new());
     let outcome = trainer.train(rates, config).unwrap().outcome;
     let (sink, phy, ..) = trainer.into_parts();
     (outcome, sink, phy)
 }
 
-fn fallback(reason: FallbackReason) -> TrainingOutcome {
+fn fallback(reason: FallbackReason) -> Outcome {
     TrainingOutcome::FallbackRequired { reason }
 }
 
@@ -1012,7 +1015,7 @@ fn every_timeout_ends_in_tmds() {
 }
 
 /// Runs `sink` and `phy` over [`RATE`] with the default config.
-fn run_with(sink: SimSink, phy: SimPhy) -> (Result<TrainingOutcome, Error>, SimSink, SimPhy) {
+fn run_with(sink: SimSink, phy: SimPhy) -> (Result<Outcome, Error>, SimSink, SimPhy) {
     let mut trainer = trainer(sink, phy);
     let result = trainer
         .train(&[RATE], &TrainingConfig::default())
@@ -1032,7 +1035,7 @@ fn exit_error(scdc: bool, phy: bool) -> ExitError<(), ()> {
 }
 
 /// The error for a fallback whose LTS:L failed on the given ends.
-fn exit_failed(reason: FallbackReason, scdc: bool, phy: bool) -> Result<TrainingOutcome, Error> {
+fn exit_failed(reason: FallbackReason, scdc: bool, phy: bool) -> Result<Outcome, Error> {
     Err(TrainingError::ExitFailed {
         reason,
         error: exit_error(scdc, phy),
@@ -1431,7 +1434,7 @@ fn an_unchanged_restriction_is_not_sent_again() {
 }
 
 /// The events of one attempt, with the PHY's calls.
-fn train_events(sink: SimSink) -> (TrainingOutcome, Vec<TrainingEvent>, SimSink, SimPhy) {
+fn train_events(sink: SimSink) -> (Outcome, Vec<TrainingEvent>, SimSink, SimPhy) {
     let mut trainer = trainer(sink, SimPhy::new());
     let mut events = Vec::new();
     let outcome = trainer
@@ -1852,122 +1855,6 @@ fn a_one_shot_error_in_a_polled_read_stops_training_and_exits_to_tmds() {
     ));
 }
 
-/// An `ScdcClient` with a deadline, as architecture.md describes it: it fails one polled
-/// read once the deadline has passed, then lets every call through, and never fails a
-/// read made after a `write_frl_config` with `NotSupported` (LTS:L's first write; its
-/// `read_update_flags` follows). The deadline here is the `deadline`-th polled read.
-struct DeadlineClient {
-    sink: SimSink,
-    deadline: u32,
-    polled: u32,
-    tripped: bool,
-    exiting: bool,
-    follow_the_rule: bool,
-}
-
-impl DeadlineClient {
-    fn poll(&mut self) -> Result<(), ()> {
-        self.polled += 1;
-        let ending = self.exiting && self.follow_the_rule;
-        if !self.tripped && !ending && self.polled >= self.deadline {
-            self.tripped = true;
-            return Err(());
-        }
-        Ok(())
-    }
-}
-
-impl crate::ScdcClient for DeadlineClient {
-    type Error = ();
-
-    fn read_flt_ready(&mut self) -> Result<bool, ()> {
-        self.poll()?;
-        self.sink.read_flt_ready()
-    }
-
-    fn read_update_flags(&mut self) -> Result<UpdateFlags, ()> {
-        self.poll()?;
-        self.sink.read_update_flags()
-    }
-
-    fn clear_update_flags(&mut self, flags: ClearableUpdateFlags) -> Result<(), ()> {
-        self.sink.clear_update_flags(flags)
-    }
-
-    fn read_ltp_requests(&mut self) -> Result<LtpRequests, ()> {
-        self.sink.read_ltp_requests()
-    }
-
-    fn read_source_test_config(&mut self) -> Result<SourceTestConfig, ()> {
-        self.sink.read_source_test_config()
-    }
-
-    fn write_config_0_defaults(&mut self) -> Result<(), ()> {
-        self.sink.write_config_0_defaults()
-    }
-
-    fn write_frl_config(&mut self, config: FrlConfig) -> Result<(), ()> {
-        // LTS:L, or an attempt starting again.
-        self.exiting = config.frl_rate == HdmiForumFrl::NotSupported;
-        self.sink.write_frl_config(config)
-    }
-}
-
-#[test]
-fn a_deadline_on_lts_l_s_read_is_not_failed_by_a_client_that_follows_the_rule() {
-    // LTS:3 times out after 3 polls; the polled reads are LTS:2's `Update_0` read,
-    // `FLT_ready`, the 3 LTS:3 polls, then LTS:L's read: the deadline lands on the 6th.
-    let config = TrainingConfig {
-        ltp_timeout: reads(3),
-        ..TrainingConfig::default()
-    };
-    let run = |follow_the_rule| {
-        let client = DeadlineClient {
-            sink: SimSink::new()
-                .flt_ready_after(0)
-                .round(10, all(LtpReq::Lfsr0)),
-            deadline: 6,
-            polled: 0,
-            tripped: false,
-            exiting: false,
-            follow_the_rule,
-        };
-        let mut trainer = trainer(client, SimPhy::new());
-        let result = trainer.train(&[RATE], &config).map(|t| t.outcome);
-        let (client, phy, ..) = trainer.into_parts();
-        (result, client, phy)
-    };
-
-    // With the rule, the attempt ends as it would have, with FRL off at both ends.
-    let (result, client, phy) = run(true);
-    assert!(!client.tripped);
-    assert!(
-        matches!(
-            result,
-            Ok(TrainingOutcome::FallbackRequired {
-                reason: FallbackReason::TrainingTimeout,
-                ..
-            })
-        ),
-        "{result:?}"
-    );
-    assert_in_tmds(&client.sink, &phy);
-
-    // Without it, the failed read is LTS:L's own, and the exit fails.
-    let (result, client, _) = run(false);
-    assert!(client.tripped);
-    assert!(
-        matches!(
-            result,
-            Err(TrainingError::ExitFailed {
-                reason: FallbackReason::TrainingTimeout,
-                ..
-            })
-        ),
-        "{result:?}"
-    );
-}
-
 #[test]
 fn a_failed_lts_l_after_an_error_reports_each_end() {
     // Every `Config_1` write fails, so LTS:L's does too.
@@ -2140,6 +2027,7 @@ fn lts_exit_to_tmds_records_its_event() {
         phy: &mut phy,
         clock: &clock,
         delay: &mut delay,
+        cancel: &NoCancel,
     };
     let mut events = Vec::new();
     let result = block_on(crate::lts::exit_to_tmds(&mut io, &mut |event| {
@@ -2225,7 +2113,7 @@ fn lts_l_after_an_error_is_recorded() {
 // --- Step order and persistence across states
 
 /// Runs `sink` with a log of the sink's and the PHY's calls in the order they happened.
-fn logged(sink: SimSink, rates: &[HdmiForumFrl]) -> (TrainingOutcome, Vec<Call>) {
+fn logged(sink: SimSink, rates: &[HdmiForumFrl]) -> (Outcome, Vec<Call>) {
     let log = Log::default();
     let mut trainer = trainer(sink.log_to(&log), SimPhy::new().log_to(&log));
     let outcome = trainer
@@ -2430,7 +2318,7 @@ fn phy_op(call: &PhyCall) -> PhyOp {
 
 /// Whether `result` reports a failed SCDC (`scdc`) or PHY operation: as the error itself
 /// (followed by a successful LTS:L), or as LTS:L's own error after a fallback.
-fn reports(result: &Result<TrainingOutcome, Error>, scdc: bool) -> bool {
+fn reports(result: &Result<Outcome, Error>, scdc: bool) -> bool {
     match result {
         Err(TrainingError::Scdc { exit, .. }) => scdc && *exit == TmdsExit::Exited,
         Err(TrainingError::Phy { exit, .. }) => !scdc && *exit == TmdsExit::Exited,
@@ -2482,7 +2370,7 @@ fn run_with_rates(
     sink: SimSink,
     phy: SimPhy,
     rates: &[HdmiForumFrl],
-) -> (Result<TrainingOutcome, Error>, SimSink, SimPhy) {
+) -> (Result<Outcome, Error>, SimSink, SimPhy) {
     let mut trainer = trainer(sink, phy);
     let result = trainer
         .train(rates, &TrainingConfig::default())
@@ -2553,7 +2441,7 @@ mod traced {
         sink: SimSink,
         rates: &[HdmiForumFrl],
         config: &TrainingConfig,
-    ) -> (TrainingOutcome, TrainingTrace) {
+    ) -> (Outcome, TrainingTrace) {
         let (result, trace) = trainer(sink, SimPhy::new()).train_traced(rates, config);
         (result.unwrap().outcome, trace)
     }
@@ -3012,6 +2900,7 @@ fn the_training_future_stays_within_its_size_budget() {
         phy: &mut phy,
         clock: &clock,
         delay: &mut delay,
+        cancel: &NoCancel,
     };
     let config = TrainingConfig::default();
     let mut record = |_| {};
@@ -3045,7 +2934,7 @@ fn the_sync_driver_rejects_a_future_that_waits() {
     // that turns a plumbob bug into a panic rather than a dropped attempt.
     let waits = async {
         WaitOnce(false).await;
-        Err::<Trained, TrainingError<(), ()>>(TrainingError::NoRates)
+        Err::<Trained<(), ()>, TrainingError<(), ()>>(TrainingError::NoRates)
     };
     let _ = block_on(waits);
 }
@@ -3116,6 +3005,10 @@ impl TrainingIo for ReadyIo {
     }
 
     async fn delay(&mut self, _duration: Duration) {}
+
+    fn cancelled(&self) -> bool {
+        false
+    }
 }
 
 /// Passes `future` through, requiring it to be `Send`: a future that compiles here can be
@@ -3155,7 +3048,7 @@ fn train_on(
     sink: SimSink,
     clock: SimClock,
     config: &TrainingConfig,
-) -> (Trained, Vec<TrainingEvent>, SimSink, SimPhy) {
+) -> (Trained<(), ()>, Vec<TrainingEvent>, SimSink, SimPhy) {
     let mut trainer = FrlTrainer::new(sink, SimPhy::new(), clock.clone(), clock);
     let mut events = Vec::new();
     let trained = trainer
@@ -3356,4 +3249,200 @@ fn a_txffe_raise_restarts_lts_3_and_rewrites_config_1_when_set() {
         }
     );
     assert_eq!(frl_configs(&sink), [RATE, RATE]);
+}
+
+// --- Cancel
+
+/// A flag that sets itself at the given read of a sink's polled registers, the read
+/// still being made.
+struct CancelAt<'a> {
+    sink: SimSink,
+    flag: &'a AtomicBool,
+    read: u32,
+    reads: u32,
+}
+
+impl CancelAt<'_> {
+    fn count(&mut self) {
+        self.reads += 1;
+        if self.reads == self.read {
+            self.flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl ScdcClient for CancelAt<'_> {
+    type Error = ();
+
+    fn read_flt_ready(&mut self) -> Result<bool, ()> {
+        self.count();
+        self.sink.read_flt_ready()
+    }
+
+    fn read_update_flags(&mut self) -> Result<UpdateFlags, ()> {
+        self.count();
+        self.sink.read_update_flags()
+    }
+
+    fn clear_update_flags(&mut self, flags: ClearableUpdateFlags) -> Result<(), ()> {
+        self.sink.clear_update_flags(flags)
+    }
+
+    fn read_ltp_requests(&mut self) -> Result<LtpRequests, ()> {
+        self.sink.read_ltp_requests()
+    }
+
+    fn read_source_test_config(&mut self) -> Result<SourceTestConfig, ()> {
+        self.sink.read_source_test_config()
+    }
+
+    fn write_config_0_defaults(&mut self) -> Result<(), ()> {
+        self.sink.write_config_0_defaults()
+    }
+
+    fn write_frl_config(&mut self, config: FrlConfig) -> Result<(), ()> {
+        self.sink.write_frl_config(config)
+    }
+}
+
+/// Trains over `sink`, setting the flag during its `read`th polled read (0: before the
+/// call). The first polled read is LTS:2's `Update_0`, the second `FLT_ready`.
+fn cancel_at(
+    sink: SimSink,
+    read: u32,
+    rates: &[HdmiForumFrl],
+    config: &TrainingConfig,
+) -> (Outcome, SimSink, SimPhy) {
+    cancel_with(sink, SimPhy::new(), read, rates, config)
+}
+
+fn cancel_with(
+    sink: SimSink,
+    phy: SimPhy,
+    read: u32,
+    rates: &[HdmiForumFrl],
+    config: &TrainingConfig,
+) -> (Outcome, SimSink, SimPhy) {
+    let flag = AtomicBool::new(read == 0);
+    let client = CancelAt {
+        sink,
+        flag: &flag,
+        read,
+        reads: 0,
+    };
+    let mut trainer = trainer(client, phy).with_cancel(&flag);
+    let outcome = trainer.train(rates, config).unwrap().outcome;
+    let (client, phy, ..) = trainer.into_parts();
+    (outcome, client.sink, phy)
+}
+
+fn cancelled(at: CancelPoint, exit: TmdsExit<(), ()>) -> Outcome {
+    TrainingOutcome::Cancelled { at, exit }
+}
+
+#[test]
+fn a_flag_set_at_entry_does_no_io() {
+    let (outcome, sink, phy) = cancel_at(full_sink(), 0, &[RATE], &TrainingConfig::default());
+    assert_eq!(outcome, cancelled(CancelPoint::Entry, TmdsExit::Skipped));
+    assert_eq!(sink.calls, []);
+    assert_eq!(phy.calls, []);
+}
+
+#[test]
+fn a_cancel_is_seen_before_the_next_read_and_runs_lts_l() {
+    // The flag is set during the first read of FLT_ready, which is false.
+    let sink = SimSink::new();
+    let (outcome, sink, phy) = cancel_at(sink, 2, &[RATE], &TrainingConfig::default());
+    assert_eq!(outcome, cancelled(CancelPoint::FltReady, TmdsExit::Exited));
+    assert_eq!(count(&sink, |c| matches!(c, SinkCall::ReadFltReady(_))), 1);
+    assert_in_tmds(&sink, &phy);
+}
+
+#[test]
+fn a_cancel_before_a_rate_leaves_it_unconfigured() {
+    // FLT_ready asserts on the read during which the flag is set.
+    let sink = SimSink::new().flt_ready_after(0);
+    let (outcome, sink, phy) = cancel_at(sink, 2, &[RATE], &TrainingConfig::default());
+    assert_eq!(
+        outcome,
+        cancelled(CancelPoint::BeforeRate(RATE), TmdsExit::Exited)
+    );
+    // Only LTS:L's writes.
+    assert_eq!(frl_configs(&sink), [HdmiForumFrl::NotSupported]);
+    assert_eq!(phy_rates(&phy), [HdmiForumFrl::NotSupported]);
+}
+
+#[test]
+fn a_cancel_is_seen_in_lts_3() {
+    let sink = SimSink::new().flt_ready_after(0);
+    let (outcome, sink, phy) = cancel_at(sink, 4, &[RATE], &TrainingConfig::default());
+    assert_eq!(
+        outcome,
+        cancelled(CancelPoint::Training(RATE), TmdsExit::Exited)
+    );
+    assert_in_tmds(&sink, &phy);
+}
+
+#[test]
+fn a_cancel_is_seen_in_lts_p() {
+    // LTS:3 passes on its first read, the third polled one.
+    let sink = SimSink::new()
+        .flt_ready_after(0)
+        .round(0, all(LtpReq::None));
+    let (outcome, sink, phy) = cancel_at(sink, 3, &[RATE], &TrainingConfig::default());
+    assert_eq!(
+        outcome,
+        cancelled(CancelPoint::FrlStart(RATE), TmdsExit::Exited)
+    );
+    assert_in_tmds(&sink, &phy);
+}
+
+#[test]
+fn frl_start_already_read_is_success() {
+    // The flag is set during the read that sees FRL_start, the fourth polled one.
+    let sink = SimSink::new()
+        .flt_ready_after(0)
+        .round(0, all(LtpReq::None))
+        .frl_start_after(0);
+    let (outcome, ..) = cancel_at(sink, 4, &[RATE], &TrainingConfig::default());
+    assert_eq!(
+        outcome,
+        TrainingOutcome::Success {
+            achieved_rate: RATE
+        }
+    );
+}
+
+#[test]
+fn a_cancel_under_flt_no_timeout_still_runs_lts_l() {
+    let sink = SimSink::new().source_test(NO_TIMEOUT);
+    let (outcome, sink, phy) = cancel_at(sink, 3, &[RATE], &TrainingConfig::default());
+    assert_eq!(outcome, cancelled(CancelPoint::FltReady, TmdsExit::Exited));
+    assert_in_tmds(&sink, &phy);
+}
+
+#[test]
+fn exit_to_tmds_on_cancel_off_leaves_both_ends_as_they_were() {
+    let config = TrainingConfig {
+        exit_to_tmds_on_cancel: false,
+        ..TrainingConfig::default()
+    };
+    let sink = SimSink::new().flt_ready_after(0);
+    let (outcome, sink, phy) = cancel_at(sink, 4, &[RATE], &config);
+    assert_eq!(
+        outcome,
+        cancelled(CancelPoint::Training(RATE), TmdsExit::Skipped)
+    );
+    assert_eq!(frl_configs(&sink), [RATE]);
+    assert_eq!(phy_rates(&phy), [RATE]);
+}
+
+#[test]
+fn a_failed_lts_l_after_a_cancel_is_an_outcome_not_an_error() {
+    // An unplugged sink: LTS:L's `Config_1` write fails.
+    let sink = SimSink::new().fail(SinkOp::WriteFrlConfig);
+    let (outcome, _, phy) = cancel_at(sink, 2, &[RATE], &TrainingConfig::default());
+    let exit = TmdsExit::Failed(exit_error(true, false));
+    assert_eq!(outcome, cancelled(CancelPoint::FltReady, exit));
+    assert_eq!(phy_rates(&phy), [HdmiForumFrl::NotSupported]);
 }

@@ -52,9 +52,9 @@ pub enum TrainingWarning {
 /// happened.
 #[non_exhaustive]
 #[derive(Clone)]
-pub struct Trained {
+pub struct Trained<ScdcErr, PhyErr> {
     /// The outcome.
-    pub outcome: TrainingOutcome,
+    pub outcome: TrainingOutcome<ScdcErr, PhyErr>,
     #[cfg(feature = "alloc")]
     warnings: Vec<TrainingWarning>,
     /// Inline storage: the first `len` slots hold the warnings, the rest [`UNUSED`].
@@ -74,8 +74,8 @@ const UNUSED: TrainingWarning = TrainingWarning::UndefinedLtpRequest {
     in_use: false,
 };
 
-impl Trained {
-    pub(crate) fn new(outcome: TrainingOutcome) -> Self {
+impl<ScdcErr, PhyErr> Trained<ScdcErr, PhyErr> {
+    pub(crate) fn new(outcome: TrainingOutcome<ScdcErr, PhyErr>) -> Self {
         Self {
             outcome,
             #[cfg(feature = "alloc")]
@@ -163,7 +163,9 @@ impl Trained {
 
 // By hand, so that every build compares and prints the outcome and the warnings in use,
 // never the unused inline slots.
-impl core::fmt::Debug for Trained {
+impl<ScdcErr: core::fmt::Debug, PhyErr: core::fmt::Debug> core::fmt::Debug
+    for Trained<ScdcErr, PhyErr>
+{
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Trained")
             .field("outcome", &self.outcome)
@@ -172,13 +174,13 @@ impl core::fmt::Debug for Trained {
     }
 }
 
-impl PartialEq for Trained {
+impl<ScdcErr: PartialEq, PhyErr: PartialEq> PartialEq for Trained<ScdcErr, PhyErr> {
     fn eq(&self, other: &Self) -> bool {
         self.outcome == other.outcome && self.warnings() == other.warnings()
     }
 }
 
-impl Eq for Trained {}
+impl<ScdcErr: Eq, PhyErr: Eq> Eq for Trained<ScdcErr, PhyErr> {}
 
 #[cfg(test)]
 mod tests {
@@ -195,7 +197,7 @@ mod tests {
 
     #[test]
     fn the_repeat_count_saturates() {
-        let mut trained = Trained::new(TrainingOutcome::FallbackRequired {
+        let mut trained = Trained::<(), ()>::new(TrainingOutcome::FallbackRequired {
             reason: FallbackReason::TrainingTimeout,
         });
         trained.observe(&undefined(0, 0x9, true));
@@ -216,7 +218,7 @@ mod tests {
 
     #[test]
     fn repeats_on_a_lane_are_merged_with_the_last_value() {
-        let mut trained = Trained::new(TrainingOutcome::FallbackRequired {
+        let mut trained = Trained::<(), ()>::new(TrainingOutcome::FallbackRequired {
             reason: FallbackReason::TrainingTimeout,
         });
         trained.observe(&undefined(1, 0x9, true));
@@ -259,7 +261,7 @@ mod tests {
     fn every_distinct_warning_fits() {
         // Lanes 0–2 are always in use; lane 3 can be either: five undefined-request
         // warnings at most, and `FrlStartNotSeen`.
-        let mut trained = Trained::new(TrainingOutcome::FallbackRequired {
+        let mut trained = Trained::<(), ()>::new(TrainingOutcome::FallbackRequired {
             reason: FallbackReason::TrainingTimeout,
         });
         for (lane, in_use) in [(0, true), (1, true), (2, true), (3, true), (3, false)] {
@@ -275,7 +277,7 @@ mod tests {
         const { assert!(6 <= MAX_WARNINGS) };
     }
 
-    fn timed_out() -> Trained {
+    fn timed_out() -> Trained<(), ()> {
         Trained::new(TrainingOutcome::FallbackRequired {
             reason: FallbackReason::TrainingTimeout,
         })
@@ -299,7 +301,7 @@ mod tests {
         assert_ne!(a, b);
         b.observe(&undefined(1, 0x9, true));
         assert_eq!(a, b);
-        let c = Trained::new(TrainingOutcome::FallbackRequired {
+        let c = Trained::<(), ()>::new(TrainingOutcome::FallbackRequired {
             reason: FallbackReason::RatesExhausted,
         });
         assert_ne!(timed_out(), c);
