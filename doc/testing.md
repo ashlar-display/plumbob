@@ -78,7 +78,7 @@ kept apart, and the five distinct warnings an attempt can produce fit without `a
   `InvalidRates`, and an empty list as `NoRates`, with no SCDC or PHY call; every FRL
   rate, in order, walked through
 - LTS:4: stepping down through the list, resetting the lanes, moving to a 3-lane rate, a
-  fresh poll limit per rate, and running out of rates
+  fresh time limit per rate, and running out of rates
 - LTS:L: the exact exit sequence, clearing a pending `FLT_update`, every timeout
   ending in LTS:L, and every step attempted when one of them fails, with the first error
   returned

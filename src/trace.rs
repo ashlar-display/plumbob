@@ -134,7 +134,8 @@ pub enum TrainingEventKind {
         /// What is wrong with the list.
         reason: RefusalReason,
     },
-    /// The sink's `Source_Test_Configuration` was read (LTS:2 or LTS:3).
+    /// The sink's `Source_Test_Configuration` was read and differs from the last value
+    /// read, up to [`MAX_SOURCE_TEST_EVENTS_PER_PASS`] per pass.
     #[non_exhaustive]
     SourceTestConfigRead {
         /// The register as read: all six bits, including those plumbob does not act on.
@@ -163,8 +164,10 @@ pub enum TrainingEventKind {
         /// The FFE levels advertised, limited for the rate.
         ffe_levels: FfeLevels,
     },
-    /// LTS:3: the sink posted new requests (one event per `FLT_update`, not per poll).
-    /// The requests that pass training are recorded as [`TrainingPassed`] instead.
+    /// LTS:3: the sink posted requests that differ from those before them in this pass; an
+    /// `FLT_update` that repeats them adds no event, and changes past
+    /// [`MAX_SINK_EVENTS_PER_PASS`] are only counted. The requests that pass training are
+    /// recorded as [`TrainingPassed`] instead.
     ///
     /// [`TrainingPassed`]: TrainingEventKind::TrainingPassed
     #[non_exhaustive]
@@ -182,7 +185,10 @@ pub enum TrainingEventKind {
     },
     /// LTS:3: a lane requested a value HDMI 2.1 leaves undefined (0x9–0xD). A
     /// lane in use keeps its pattern and TxFFE level; lane 3 at a 3-lane rate is not in
-    /// use, and its requests are not acted on whatever their value.
+    /// use, and its requests are not acted on whatever their value. Recorded when the
+    /// lane's value changes, within the same limit as [`LtpRequested`].
+    ///
+    /// [`LtpRequested`]: TrainingEventKind::LtpRequested
     #[non_exhaustive]
     UndefinedLtpRequest {
         /// The lane (0–3).
@@ -396,7 +402,7 @@ pub enum TrainingStep {
 }
 
 /// The full record of a training attempt: the rates passed in, the configuration in
-/// force (so poll counts can be read against their limits) and the ordered events.
+/// force (the time limits the events are read against) and the ordered events.
 ///
 /// Requires the `alloc` feature.
 #[cfg(feature = "alloc")]

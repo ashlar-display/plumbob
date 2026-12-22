@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gains `Cancelled`.
 - **`TrainingEvent` is a time stamp and a `TrainingEventKind`**, which holds the old
   variants. Timeouts and `NoTimeoutCapReached` gain `clock_stalled`.
+- **The sink-driven events are recorded on change only.** `SourceTestConfigRead`,
+  `LtpRequested` and `UndefinedLtpRequest` were recorded on each read or request; now a
+  repeat adds no event, and each LTS:3 or LTS:P pass records a limited number, counting the
+  rest in `EventsLeftOut`. Warnings still count every occurrence.
 - **The default LTS:2 limit is 300 ms** (it was 50 polls, documented as 100 ms), and the cap
   under `FLT_no_timeout` 1 s (it was 500 polls).
 

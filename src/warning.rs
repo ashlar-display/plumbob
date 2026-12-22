@@ -17,7 +17,8 @@ pub const MAX_WARNINGS: usize = 6;
 /// Warnings do not change the outcome: the attempt went on as the procedure says. They
 /// report sink behaviour a caller may want to know about, without reading the trace.
 /// Repeats are merged, so a sink that posts the same anomaly on every round produces one
-/// warning with a count; the trace has each occurrence.
+/// warning with a count of them all; the events record only changes, up to a limit per pass
+/// ([`MAX_SINK_EVENTS_PER_PASS`](crate::MAX_SINK_EVENTS_PER_PASS)).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrainingWarning {
