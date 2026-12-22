@@ -41,8 +41,9 @@ pub use types::{
 /// The SCDC error classification the events carry, re-exported from `hdmi-hal`.
 pub use hdmi_hal::ddc::{DdcError, DdcErrorKind};
 pub use trace::{
-    ExitStatus, MAX_EXIT_EVENTS, MAX_SINK_EVENTS_PER_PASS, RateList, RefusalReason, TrainingEnd,
-    TrainingEvent, TrainingEventKind, TrainingStep, max_events,
+    ExitStatus, MAX_EXIT_EVENTS, MAX_SINK_EVENTS_PER_PASS, MAX_SOURCE_TEST_EVENTS_PER_PASS,
+    RateList, RefusalReason, TrainingEnd, TrainingEvent, TrainingEventKind, TrainingStep,
+    max_events,
 };
 
 /// The FRL rate and the PHY interface `FrlTrainer` drives, re-exported from `display-types`

@@ -668,11 +668,14 @@ with no type parameters; the values are in the outcome or the `TrainingError`.
 **Bound.** `max_events(rates, max_retrains)` is the most events one call records, so a
 caller without `alloc` can size a buffer that drops nothing. To keep it finite, the three
 kinds a sink drives (`SourceTestConfigRead`, `LtpRequested`, `UndefinedLtpRequest`) are
-recorded only when their value changes, and at most `MAX_SINK_EVENTS_PER_PASS` (16) of them
-in one LTS:3 or LTS:P pass; `EventsLeftOut` then says how many more there were. Warnings are
+recorded only when their value changes, and in one LTS:3 or LTS:P pass at most
+`MAX_SINK_EVENTS_PER_PASS` (16) of the two request kinds and
+`MAX_SOURCE_TEST_EVENTS_PER_PASS` (4) of `SourceTestConfigRead`, counted apart so that a
+sink's requests cannot push out the `FLT_no_timeout` change that decides how the attempt
+ends; `EventsLeftOut` then says how many more there were. Warnings are
 counted before this, and `FfeRaised` is bounded by the levels. An event is 128 bytes on a
 64-bit host, mostly `Started`'s configuration, and the bound with the default retrains is
-217 for one rate and 597 for six; a caller without the memory keeps what it needs in the
+249 for one rate and 649 for six; a caller without the memory keeps what it needs in the
 callback.
 
 ### `TrainingTrace`

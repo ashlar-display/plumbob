@@ -35,7 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `lts::MAX_READS_WITHOUT_PROGRESS`, the guard against a clock that stands still.
 - The events `Started`, `Refused`, `Ended`, `ScdcStepFailed`, `PhyStepFailed`,
   `ExitStarted`, `FrlStartNotSeen` and `EventsLeftOut`, `exit_to_tmds_with_events`, and the
-  bound `max_events` (with `MAX_EXIT_EVENTS` and `MAX_SINK_EVENTS_PER_PASS`).
+  bound `max_events` (with `MAX_EXIT_EVENTS`, `MAX_SINK_EVENTS_PER_PASS` and
+  `MAX_SOURCE_TEST_EVENTS_PER_PASS`).
 - `Cancel`, `NoCancel`, `Clock`, `Delay`, `Timestamp`, `DdcError` and `DdcErrorKind` are
   re-exported.
 

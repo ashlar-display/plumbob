@@ -8,11 +8,15 @@ use crate::types::{FfeLevels, LtpRequests, SourceTestConfig};
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-/// The most events of the kinds a sink drives (`SourceTestConfigRead`, `LtpRequested`,
-/// `UndefinedLtpRequest`) recorded in one LTS:3 or LTS:P pass. Each is recorded only when
-/// its value changes; those past this number are counted in
-/// [`EventsLeftOut`](TrainingEventKind::EventsLeftOut).
+/// The most events of the sink's lane requests (`LtpRequested`, `UndefinedLtpRequest`)
+/// recorded in one LTS:3 or LTS:P pass. Each is recorded only when its value changes; those
+/// past this number are counted in [`EventsLeftOut`](TrainingEventKind::EventsLeftOut).
 pub const MAX_SINK_EVENTS_PER_PASS: usize = 16;
+
+/// The most `SourceTestConfigRead` events recorded in one LTS:3 or LTS:P pass, as
+/// [`MAX_SINK_EVENTS_PER_PASS`] but counted apart: a sink whose requests fill that limit
+/// cannot push out the `FLT_no_timeout` change that decides how the attempt ends.
+pub const MAX_SOURCE_TEST_EVENTS_PER_PASS: usize = 4;
 
 /// The most events [`exit_to_tmds`](crate::lts::exit_to_tmds) records: its start, one for
 /// each of LTS:L's five steps that fails, and its result.
@@ -31,11 +35,12 @@ pub const fn max_events(rates: usize, max_retrains: u32) -> usize {
     let raises = 4 * FfeLevels::MAX.value() as usize;
     // Per rate: `RateConfigured`, `RateLowered` or `RatesExhausted`, and the raises.
     let per_rate = 2 + 2 * raises;
-    // Per LTS:3 pass: the sink's kinds, `EventsLeftOut`, and `TrainingPassed` or a
-    // timeout.
-    let per_lts_3 = MAX_SINK_EVENTS_PER_PASS + 2;
+    // Per pass, the kinds a sink drives.
+    let sink_driven = MAX_SINK_EVENTS_PER_PASS + MAX_SOURCE_TEST_EVENTS_PER_PASS;
+    // Per LTS:3 pass: those, `EventsLeftOut`, and `TrainingPassed` or a timeout.
+    let per_lts_3 = sink_driven + 2;
     // Per LTS:P pass: as LTS:3, and `FrlStartWithRetrain`.
-    let per_lts_p = MAX_SINK_EVENTS_PER_PASS + 3;
+    let per_lts_p = sink_driven + 3;
     // `Started`, LTS:2's source test read and `FLT_ready`, the step that failed, LTS:L's
     // failed steps and result, and `Ended`.
     let once = 1 + 2 + 1 + (LTS_L_STEPS + 1) + 1;
@@ -258,7 +263,8 @@ pub enum TrainingEventKind {
         clock_stalled: bool,
     },
     /// Events of the kinds a sink drives were left out of the LTS:3 or LTS:P pass that
-    /// just ended, past [`MAX_SINK_EVENTS_PER_PASS`].
+    /// just ended, past [`MAX_SINK_EVENTS_PER_PASS`] or
+    /// [`MAX_SOURCE_TEST_EVENTS_PER_PASS`].
     #[non_exhaustive]
     EventsLeftOut {
         /// How many.

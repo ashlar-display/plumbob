@@ -133,7 +133,8 @@ The `alloc`-gated tests exercise `train_traced` and `train_at_rate_traced` and a
   marked as not in use
 - `TrainingTrace` carrying the rates and the `TrainingConfig`
 - Events stamped from the clock, `Started` to `Ended`, a refused list, what LTS:L did, each
-  failed step, repeated values recorded once, `EventsLeftOut`, and `max_events` not exceeded
+  failed step, repeated values recorded once, `EventsLeftOut` with the two limits counted
+  apart, and `max_events` not exceeded
 - Traced and untraced runs agreeing on the outcome
 - `train_with_events` delivering exactly the events `train_traced` collects
 - An error returned with its trace: the events up to the error, then LTS:L's event

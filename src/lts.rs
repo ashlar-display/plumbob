@@ -19,8 +19,8 @@ use hdmi_hal::phy::{
 use hdmi_hal::time::Timestamp;
 
 use crate::trace::{
-    ExitStatus, MAX_SINK_EVENTS_PER_PASS, RateList, RefusalReason, TrainingEnd, TrainingEvent,
-    TrainingEventKind, TrainingStep,
+    ExitStatus, MAX_SINK_EVENTS_PER_PASS, MAX_SOURCE_TEST_EVENTS_PER_PASS, RateList, RefusalReason,
+    TrainingEnd, TrainingEvent, TrainingEventKind, TrainingStep,
 };
 use crate::training::{
     CancelPoint, ExitError, FallbackReason, FrlStartWait, OnFfeChange, TmdsExit, TrainingConfig,
@@ -474,10 +474,23 @@ struct Observer<'a, F, ScdcErr, PhyErr> {
     source_test: Option<SourceTestConfig>,
     requests: Option<LtpRequests>,
     undefined: [Option<u8>; 4],
-    /// The sink-driven events recorded, and left out, in this LTS:3 or LTS:P pass.
-    recorded: usize,
+    /// The lane request and source test events recorded, and the sink-driven events left
+    /// out, in this LTS:3 or LTS:P pass.
+    recorded: u8,
+    source_tests: u8,
     left_out: u32,
     record: &'a mut F,
+}
+
+/// Whether another event fits under `limit`, counting it in `recorded` or `left_out`.
+fn admit(recorded: &mut u8, limit: usize, left_out: &mut u32) -> bool {
+    if usize::from(*recorded) < limit {
+        *recorded += 1;
+        true
+    } else {
+        *left_out = left_out.saturating_add(1);
+        false
+    }
 }
 
 impl<F: FnMut(TrainingEvent), ScdcErr, PhyErr> Observer<'_, F, ScdcErr, PhyErr> {
@@ -486,18 +499,25 @@ impl<F: FnMut(TrainingEvent), ScdcErr, PhyErr> Observer<'_, F, ScdcErr, PhyErr> 
         match event.kind {
             TrainingEventKind::SourceTestConfigRead { config } => {
                 self.under_test = config.flt_no_timeout;
-                if self.source_test.replace(config) == Some(config) || !self.admit() {
+                if self.source_test.replace(config) == Some(config)
+                    || !admit(
+                        &mut self.source_tests,
+                        MAX_SOURCE_TEST_EVENTS_PER_PASS,
+                        &mut self.left_out,
+                    )
+                {
                     return;
                 }
             }
             TrainingEventKind::LtpRequested { requests } => {
-                if self.requests.replace(requests) == Some(requests) || !self.admit() {
+                if self.requests.replace(requests) == Some(requests) || !self.admit_request() {
                     return;
                 }
             }
             TrainingEventKind::UndefinedLtpRequest { lane, value, .. } => {
                 let last = self.undefined.get_mut(usize::from(lane));
-                if last.and_then(|last| last.replace(value)) == Some(value) || !self.admit() {
+                if last.and_then(|last| last.replace(value)) == Some(value) || !self.admit_request()
+                {
                     return;
                 }
             }
@@ -517,15 +537,13 @@ impl<F: FnMut(TrainingEvent), ScdcErr, PhyErr> Observer<'_, F, ScdcErr, PhyErr> 
         (self.record)(event);
     }
 
-    /// Whether another sink-driven event fits in this pass; counts it either way.
-    fn admit(&mut self) -> bool {
-        if self.recorded < MAX_SINK_EVENTS_PER_PASS {
-            self.recorded += 1;
-            true
-        } else {
-            self.left_out = self.left_out.saturating_add(1);
-            false
-        }
+    /// [`admit`] for a lane request event.
+    fn admit_request(&mut self) -> bool {
+        admit(
+            &mut self.recorded,
+            MAX_SINK_EVENTS_PER_PASS,
+            &mut self.left_out,
+        )
     }
 
     /// Says how many events the pass left out, and starts the next one's count.
@@ -539,6 +557,7 @@ impl<F: FnMut(TrainingEvent), ScdcErr, PhyErr> Observer<'_, F, ScdcErr, PhyErr> 
         }
         self.left_out = 0;
         self.recorded = 0;
+        self.source_tests = 0;
         self.requests = None;
         self.undefined = [None; 4];
     }
@@ -631,6 +650,7 @@ impl<Io: TrainingIo> Machine<'_, Io> {
             requests: None,
             undefined: [None; 4],
             recorded: 0,
+            source_tests: 0,
             left_out: 0,
             record,
         };

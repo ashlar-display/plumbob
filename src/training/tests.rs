@@ -10,8 +10,9 @@ use crate::types::LtpReq;
 use crate::types::SourceTestConfig;
 use crate::warning::{Trained, TrainingWarning};
 use crate::{
-    DdcErrorKind, ExitStatus, MAX_EXIT_EVENTS, MAX_SINK_EVENTS_PER_PASS, RefusalReason,
-    TrainingEnd, TrainingEvent, TrainingEventKind, TrainingStep, max_events,
+    DdcErrorKind, ExitStatus, MAX_EXIT_EVENTS, MAX_SINK_EVENTS_PER_PASS,
+    MAX_SOURCE_TEST_EVENTS_PER_PASS, RefusalReason, TrainingEnd, TrainingEvent, TrainingEventKind,
+    TrainingStep, max_events,
 };
 use hdmi_hal::phy::{LtpPattern, TxFfeRestrictions};
 use hdmi_hal::time::Timestamp;
@@ -3744,15 +3745,14 @@ fn a_sink_that_keeps_changing_its_requests_is_counted_past_the_limit() {
         &[RATE],
         &config,
     );
-    // LTS:2's source test read takes one place of the first pass.
-    assert_eq!(requested(&events), MAX_SINK_EVENTS_PER_PASS - 1);
+    assert_eq!(requested(&events), MAX_SINK_EVENTS_PER_PASS);
     let kinds = kinds(&events);
     let left_out = kinds
         .iter()
         .position(|kind| {
             *kind
                 == TrainingEventKind::EventsLeftOut {
-                    count: extra as u32 + 1,
+                    count: extra as u32,
                 }
         })
         .unwrap();
@@ -3760,6 +3760,57 @@ fn a_sink_that_keeps_changing_its_requests_is_counted_past_the_limit() {
         kinds[left_out + 1],
         TrainingEventKind::TrainingPassed { .. }
     ));
+}
+
+/// The `FLT_no_timeout` of each `SourceTestConfigRead` recorded.
+fn no_timeout_reads(events: &[TrainingEvent]) -> Vec<bool> {
+    events
+        .iter()
+        .filter_map(|event| match event.kind {
+            TrainingEventKind::SourceTestConfigRead { config } => Some(config.flt_no_timeout),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn lane_requests_past_their_limit_leave_source_test_changes_recorded() {
+    // The requests use up their places, then the tester sets FLT_no_timeout.
+    let mut sink = SimSink::new().flt_ready_after(0);
+    for i in 0..MAX_SINK_EVENTS_PER_PASS + 1 {
+        let req = if i % 2 == 0 {
+            LtpReq::Lfsr0
+        } else {
+            LtpReq::Lfsr1
+        };
+        sink = sink.round(0, all(req));
+    }
+    let sink = sink.round_with_source_test(0, all(LtpReq::Lfsr2), NO_TIMEOUT);
+    let events = events_of(sink, SimPhy::new(), &[RATE], &TrainingConfig::default());
+    assert_eq!(no_timeout_reads(&events), [false, true]);
+}
+
+#[test]
+fn source_test_changes_have_a_limit_of_their_own() {
+    let changes = MAX_SOURCE_TEST_EVENTS_PER_PASS + 2;
+    let mut sink = SimSink::new().flt_ready_after(0);
+    for i in 0..changes {
+        let config = if i % 2 == 0 {
+            PRE_SHOOT_ONLY
+        } else {
+            DE_EMPHASIS_ONLY
+        };
+        sink = sink.round_with_source_test(0, all(LtpReq::Lfsr0), config);
+    }
+    let sink = sink.round(0, all(LtpReq::None)).frl_start_after(0);
+    let events = events_of(sink, SimPhy::new(), &[RATE], &TrainingConfig::default());
+    assert_eq!(
+        no_timeout_reads(&events).len(),
+        MAX_SOURCE_TEST_EVENTS_PER_PASS
+    );
+    // LTS:2's read takes one of the first pass's places.
+    let count = (changes + 1 - MAX_SOURCE_TEST_EVENTS_PER_PASS) as u32;
+    assert!(kinds(&events).contains(&TrainingEventKind::EventsLeftOut { count }));
 }
 
 #[test]
