@@ -32,7 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`CancelPoint::FailedOperation`), not a `TrainingError`.
 - `FrlStartWait::Proceed` with `TrainingWarning::FrlStartNotSeen`, `FrlStartWait::Unlimited`,
   an unlimited `FLT_ready` wait, `poll_interval` and `OnFfeChange`.
-- `lts::MAX_READS_WITHOUT_PROGRESS`, the guard against a clock that stands still.
+- `lts::MAX_READS_WITHOUT_PROGRESS`, the guard against a clock that stands still: the
+  `Clock` must tick at least once in that many reads.
 - The events `Started`, `Refused`, `Ended`, `ScdcStepFailed`, `PhyStepFailed`,
   `ExitStarted`, `FrlStartNotSeen` and `EventsLeftOut`, `exit_to_tmds_with_events`, and the
   bound `max_events` (with `MAX_EXIT_EVENTS`, `MAX_SINK_EVENTS_PER_PASS` and

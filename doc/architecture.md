@@ -108,7 +108,10 @@ Whether the limit has passed is sampled before each read, so one read is always 
 after it, however long the caller was preempted, and it is the last. A limited wait also
 ends after `lts::MAX_READS_WITHOUT_PROGRESS` (1000) reads in a row over which the clock did
 not advance, so a stopped clock cannot hang training; its timeout event says so
-(`clock_stalled`). See also "Stopping early" below.
+(`clock_stalled`). The `Clock` must therefore tick at least once in that many reads: a tick
+shorter than 1000 times the poll interval plus one read, 2 s at the default interval. With
+a zero interval and a fast SCDC client, a coarse clock ends a wait long before its limit;
+that is a failure, never `FrlStartWait::Proceed`'s success. See also "Stopping early" below.
 
 `train` runs the source side of FRL link training over a caller-supplied list of rates, in
 order, and returns when it reaches a terminal state; `train_at_rate` is the same with a
@@ -246,7 +249,8 @@ If training has not passed within the time limit, go to LTS:L and return
      `FallbackRequired { reason: FrlStartTimeout }`, as the Intel series and the HiSilicon
      SDK fail.
    - **`Proceed(limit)`** — return `Success` with a `FrlStartNotSeen` warning, as the AMD
-     driver goes on to send video.
+     driver goes on to send video. A wait ended by a clock that did not advance falls back
+     instead.
    - **`Unlimited`** — never expires, as the Xilinx driver waits on.
 
    Under `FLT_no_timeout` the link is held instead (see below), with any of the three.
@@ -646,7 +650,7 @@ pub enum TrainingEventKind {
     RetrainsExhausted { retrains: u32 },
     FrlStart { after_polls: u32 },
     FrlStartTimeout { polls: u32, clock_stalled: bool },
-    FrlStartNotSeen { polls: u32, clock_stalled: bool },
+    FrlStartNotSeen { polls: u32 },
     // Any wait
     NoTimeoutCapReached { polls: u32, clock_stalled: bool },
     EventsLeftOut { count: u32 },

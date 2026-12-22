@@ -248,8 +248,6 @@ pub enum TrainingEventKind {
     FrlStartNotSeen {
         /// Polls made.
         polls: u32,
-        /// Whether the clock stopped advancing.
-        clock_stalled: bool,
     },
     /// LTS:2, LTS:3 or LTS:P: the sink sets `FLT_no_timeout` and the
     /// [`no_timeout_cap`](crate::TrainingConfig::no_timeout_cap) ran out. The

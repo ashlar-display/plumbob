@@ -203,7 +203,9 @@ pub enum FrlStartWait {
     /// Wait this long, then fall back with [`FallbackReason::FrlStartTimeout`].
     Fail(Duration),
     /// Wait this long, then end in [`TrainingOutcome::Success`] without `FRL_start`, with a
-    /// [`TrainingWarning::FrlStartNotSeen`](crate::TrainingWarning::FrlStartNotSeen).
+    /// [`TrainingWarning::FrlStartNotSeen`](crate::TrainingWarning::FrlStartNotSeen). A wait
+    /// ended by a clock that did not advance has not lasted this long, and falls back as
+    /// under [`Fail`](Self::Fail).
     Proceed(Duration),
     /// Wait until the sink sets `FRL_start` or asks to retrain. A sink that does neither
     /// keeps the call from returning.
@@ -243,7 +245,10 @@ pub enum OnFfeChange {
 /// A limited wait also ends after
 /// [`MAX_READS_WITHOUT_PROGRESS`](crate::lts::MAX_READS_WITHOUT_PROGRESS) reads in a row
 /// over which the clock did not advance, so a stopped clock cannot hang training; the
-/// timeout event then has `clock_stalled` set.
+/// timeout event then has `clock_stalled` set. The clock must therefore tick at least once
+/// in that many reads: its tick has to be shorter than 1000 times the poll interval plus
+/// one read (2 s at the default interval). With a zero interval and a fast SCDC client, a
+/// coarse clock ends the wait long before its limit.
 ///
 /// # Worst case
 ///

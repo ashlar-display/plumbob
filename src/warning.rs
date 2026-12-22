@@ -269,10 +269,7 @@ mod tests {
                 trained.observe(&undefined(lane, 0x9, in_use));
             }
         }
-        trained.observe(&TrainingEventKind::FrlStartNotSeen {
-            polls: 1,
-            clock_stalled: false,
-        });
+        trained.observe(&TrainingEventKind::FrlStartNotSeen { polls: 1 });
         assert_eq!(trained.iter_warnings().count(), 6);
         const { assert!(6 <= MAX_WARNINGS) };
     }

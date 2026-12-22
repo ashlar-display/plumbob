@@ -3207,6 +3207,24 @@ fn flt_no_timeout_caps_an_unlimited_wait() {
 }
 
 #[test]
+fn proceed_needs_its_limit_to_pass_not_a_stuck_clock() {
+    let config = TrainingConfig {
+        frl_start: FrlStartWait::Proceed(reads(3)),
+        ..TrainingConfig::default()
+    };
+    let sink = SimSink::new()
+        .flt_ready_after(0)
+        .round(0, all(LtpReq::None));
+    let (trained, events, ..) = train_on(sink, SimClock::frozen(), &config);
+    assert_eq!(trained.outcome, fallback(FallbackReason::FrlStartTimeout));
+    assert_eq!(trained.warnings(), []);
+    assert!(events.contains(&TrainingEventKind::FrlStartTimeout {
+        polls: crate::lts::MAX_READS_WITHOUT_PROGRESS,
+        clock_stalled: true
+    }));
+}
+
+#[test]
 fn proceed_succeeds_without_frl_start_and_warns() {
     let config = TrainingConfig {
         frl_start: FrlStartWait::Proceed(reads(3)),
@@ -3225,10 +3243,7 @@ fn proceed_succeeds_without_frl_start_and_warns() {
     assert_eq!(trained.warnings(), [TrainingWarning::FrlStartNotSeen]);
     assert_eq!(
         events.last(),
-        Some(&TrainingEventKind::FrlStartNotSeen {
-            polls: 3,
-            clock_stalled: false
-        })
+        Some(&TrainingEventKind::FrlStartNotSeen { polls: 3 })
     );
     // No LTS:L: the link stays in FRL.
     assert_eq!(frl_configs(&sink), [RATE]);

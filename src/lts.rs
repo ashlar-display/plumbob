@@ -1057,14 +1057,12 @@ impl<Io: TrainingIo> Machine<'_, Io> {
             let extended = attempt.no_timeout && !was_no_timeout;
             if sample.last && !extended {
                 let clock_stalled = sample.clock_stalled;
-                if !attempt.no_timeout && matches!(config.frl_start, FrlStartWait::Proceed(_)) {
-                    self.emit(
-                        record,
-                        TrainingEventKind::FrlStartNotSeen {
-                            polls,
-                            clock_stalled,
-                        },
-                    );
+                // `Proceed` is for a limit that has passed, not for a clock that stood still.
+                if !attempt.no_timeout
+                    && !clock_stalled
+                    && matches!(config.frl_start, FrlStartWait::Proceed(_))
+                {
+                    self.emit(record, TrainingEventKind::FrlStartNotSeen { polls });
                     return Ok(State::Success);
                 }
                 return Ok(attempt.timed_out(
