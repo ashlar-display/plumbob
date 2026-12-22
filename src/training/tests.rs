@@ -3964,3 +3964,167 @@ fn the_documented_worst_cases_are_what_the_longest_attempts_take() {
         );
     }
 }
+
+// --- The bounds, and the edges of a wait and of a pass
+
+#[test]
+fn the_bounds_are_the_sum_of_what_each_part_of_an_attempt_records() {
+    // LTS:L's start, five steps and result.
+    assert_eq!(MAX_EXIT_EVENTS, 7);
+    // 11 for the attempt, 58 a rate, 22 an LTS:3 pass (one for each rate and retrain), 23
+    // an LTS:P pass (the first and each retrain).
+    assert_eq!(max_events(0, 0), 11 + 23);
+    assert_eq!(max_events(1, 0), 11 + 58 + 22 + 23);
+    assert_eq!(max_events(2, 0), 11 + 2 * 58 + 2 * 22 + 23);
+    assert_eq!(max_events(0, 2), 11 + 2 * 22 + 3 * 23);
+    // The figures in doc/architecture.md.
+    let retrains = TrainingConfig::default().max_retrains;
+    assert_eq!(max_events(1, retrains), 249);
+    assert_eq!(max_events(6, retrains), 649);
+}
+
+#[test]
+fn a_rate_list_prints_as_its_rates() {
+    let rates = [HdmiForumFrl::Rate12Gbps4Lanes, RATE];
+    assert_eq!(
+        std::format!("{:?}", crate::RateList::new(&rates)),
+        std::format!("{rates:?}")
+    );
+}
+
+#[test]
+fn a_wait_longer_than_the_stuck_clock_guard_ends_at_its_limit() {
+    let polls = crate::lts::MAX_READS_WITHOUT_PROGRESS + 10;
+    let config = TrainingConfig {
+        flt_ready_timeout: Some(reads(polls)),
+        ..TrainingConfig::default()
+    };
+    let (_, events, ..) = train_on(SimSink::new(), SimClock::new(), &config);
+    assert_eq!(flt_ready_polls(&events), Some((polls, false)));
+}
+
+#[test]
+fn a_cap_that_comes_into_force_on_the_last_read_gets_another() {
+    // LTS:3: its only read finds FLT_no_timeout set.
+    let config = TrainingConfig {
+        ltp_timeout: Duration::ZERO,
+        ..TrainingConfig::default()
+    };
+    let sink = SimSink::new()
+        .flt_ready_after(0)
+        .source_test_after(0, NO_TIMEOUT)
+        .round(1, all(LtpReq::None))
+        .frl_start_after(0);
+    let (outcome, ..) = run(sink, &[RATE], &config);
+    let success = TrainingOutcome::Success {
+        achieved_rate: RATE,
+    };
+    assert_eq!(outcome, success);
+    // LTS:P: the same, after LTS:3 passed on the first read.
+    let config = TrainingConfig {
+        frl_start: FrlStartWait::Fail(Duration::ZERO),
+        ..TrainingConfig::default()
+    };
+    let sink = SimSink::new()
+        .flt_ready_after(0)
+        .round(0, all(LtpReq::None))
+        .source_test_after(1, NO_TIMEOUT)
+        .frl_start_after(1);
+    let (outcome, ..) = run(sink, &[RATE], &config);
+    assert_eq!(outcome, success);
+}
+
+#[test]
+fn a_pass_ended_by_an_error_still_says_what_it_left_out() {
+    let mut sink = SimSink::new().flt_ready_after(0);
+    for i in 0..MAX_SINK_EVENTS_PER_PASS + 3 {
+        let req = if i % 2 == 0 {
+            LtpReq::Lfsr0
+        } else {
+            LtpReq::Lfsr1
+        };
+        sink = sink.round(0, all(req));
+    }
+    // The read after the last of those.
+    let failing = MAX_SINK_EVENTS_PER_PASS as u32 + 4;
+    let sink = sink
+        .round(0, all(LtpReq::Lfsr2))
+        .fail_call(SinkOp::ReadLtpRequests, failing);
+    let events = events_of(sink, SimPhy::new(), &[RATE], &TrainingConfig::default());
+    assert!(kinds(&events).contains(&TrainingEventKind::EventsLeftOut { count: 3 }));
+}
+
+#[test]
+fn each_pass_records_its_first_requests_again() {
+    let mut requests = all(LtpReq::Lfsr0);
+    requests.lane1 = LtpReq::Reserved(0x9);
+    // Passes, then a retrain that asks for the same, and changes the test configuration.
+    let sink = SimSink::new()
+        .flt_ready_after(0)
+        .round(0, requests)
+        .round(0, all(LtpReq::None))
+        .round(0, requests)
+        .round(0, all(LtpReq::None))
+        .frl_start_after(0);
+    let events = events_of(sink, SimPhy::new(), &[RATE], &TrainingConfig::default());
+    assert_eq!(requested(&events), 2);
+    let undefined = kinds(&events)
+        .iter()
+        .filter(|kind| matches!(kind, TrainingEventKind::UndefinedLtpRequest { .. }))
+        .count();
+    assert_eq!(undefined, 2);
+}
+
+#[test]
+fn a_failed_lts_l_step_is_named() {
+    let mut events = Vec::new();
+    let sink = SimSink::new().fail(SinkOp::WriteFrlConfig);
+    let _ = trainer(sink, SimPhy::new()).exit_to_tmds_with_events(&mut |event| events.push(event));
+    assert!(kinds(&events).contains(&TrainingEventKind::ScdcStepFailed {
+        step: TrainingStep::WriteFrlConfig,
+        kind: DdcErrorKind::Other,
+        ends: false
+    }));
+}
+
+#[test]
+fn each_pass_counts_its_limits_from_zero() {
+    // Two LTS:3 passes, a retrain between them, each with one request event and one source
+    // test change past the limits.
+    let mut sink = SimSink::new().flt_ready_after(0);
+    let mut configs = [PRE_SHOOT_ONLY, DE_EMPHASIS_ONLY].into_iter().cycle();
+    for _ in 0..2 {
+        for i in 0..MAX_SINK_EVENTS_PER_PASS + 1 {
+            let requests = all(if i % 2 == 0 {
+                LtpReq::Lfsr0
+            } else {
+                LtpReq::Lfsr1
+            });
+            // Not with the round that asks for the retrain, which LTS:P reads.
+            sink = match configs.next() {
+                Some(config) if i > 0 && i <= MAX_SOURCE_TEST_EVENTS_PER_PASS + 1 => {
+                    sink.round_with_source_test(0, requests, config)
+                }
+                _ => sink.round(0, requests),
+            };
+        }
+        sink = sink.round(0, all(LtpReq::None));
+    }
+    let sink = sink.frl_start_after(0);
+    let events = events_of(sink, SimPhy::new(), &[RATE], &TrainingConfig::default());
+
+    assert_eq!(requested(&events), 2 * MAX_SINK_EVENTS_PER_PASS);
+    assert_eq!(
+        no_timeout_reads(&events).len(),
+        2 * MAX_SOURCE_TEST_EVENTS_PER_PASS
+    );
+    let left_out: Vec<u32> = kinds(&events)
+        .iter()
+        .filter_map(|kind| match *kind {
+            TrainingEventKind::EventsLeftOut { count } => Some(count),
+            _ => None,
+        })
+        .collect();
+    // The first pass also has LTS:2's source test read.
+    assert_eq!(left_out, [3, 2]);
+}
