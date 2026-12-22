@@ -227,8 +227,10 @@ impl FrlStartWait {
 pub enum OnFfeChange {
     /// LTS:3 goes on; its time still runs from its entry.
     Continue,
-    /// Write `Config_1` again and start LTS:3's time again, as the HiSilicon SDK does.
-    /// There are at most as many restarts as the levels can be raised.
+    /// Write `Config_1` again and start LTS:3's time again. The HiSilicon SDK starts
+    /// training again here; writing `Config_1` to do it is plumbob's choice, as what that
+    /// SDK's training engine writes is not visible. There are at most as many restarts as
+    /// the levels can be raised.
     Restart,
 }
 

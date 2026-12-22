@@ -206,7 +206,9 @@ always what the PHY was last told: LTS:2 leaves every lane with no pattern and T
      own accounts for.
    With `TrainingConfig::on_ffe_change` set to `OnFfeChange::Restart`, a round that raised
    a level writes `Config_1` again after the PHY has the levels, and LTS:3's time starts
-   again, as the HiSilicon SDK does. By default the time runs on, as in the AMD, Intel,
+   again. The HiSilicon SDK starts training again here, with a new wait; writing `Config_1`
+   to do it is plumbob's choice, as what that SDK's training engine writes is not visible.
+   By default the time runs on, as in the AMD, Intel,
    Xilinx and Amlogic drivers.
 4. Clear `FLT_update` so the sink can post its next request.
 

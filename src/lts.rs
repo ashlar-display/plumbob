@@ -966,7 +966,8 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                 }
                 let restart = ffe_changed && config.on_ffe_change == OnFfeChange::Restart;
                 if restart {
-                    // After the PHY has the new levels, as the HiSilicon SDK orders it.
+                    // After the PHY has the new levels: the HiSilicon SDK sets them before it
+                    // starts training again.
                     self.write_rate(attempt.rate, config, record).await?;
                 }
                 self.clear(FLT_UPDATE).await?;
