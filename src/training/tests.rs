@@ -3864,3 +3864,103 @@ fn no_attempt_passes_the_published_bounds() {
     assert_eq!(exit[0].kind, TrainingEventKind::ExitStarted);
     assert_eq!(max_events(usize::MAX, u32::MAX), usize::MAX);
 }
+
+// --- Worst case
+
+/// The simulated time of the longest attempt over `rates`: a sink that answers on the last
+/// read of every wait, raises one lane at a time where each raise restarts LTS:3's time,
+/// asks for every rate step and every retrain, and never sets `FRL_start`.
+fn worst_case(rates: &[HdmiForumFrl], no_timeout: bool, on_ffe_change: OnFfeChange) -> Duration {
+    let config = TrainingConfig {
+        on_ffe_change,
+        ..TrainingConfig::default()
+    };
+    let interval = config.poll_interval.as_millis();
+    let cap = config.no_timeout_cap;
+    // The empty reads before the one made at `limit`.
+    let last = |limit: Duration| {
+        let limit = if no_timeout { cap } else { limit };
+        (limit.as_millis() / interval) as u32
+    };
+    let ltp = last(config.ltp_timeout);
+    let frl_start = last(config.frl_start.limit().unwrap());
+
+    let mut sink = SimSink::new().flt_ready_after(last(config.flt_ready_timeout.unwrap()));
+    if no_timeout {
+        sink = sink.source_test(NO_TIMEOUT);
+    }
+    for (i, rate) in rates.iter().enumerate() {
+        if on_ffe_change == OnFfeChange::Restart {
+            for lane in 0..rate.lanes().count() {
+                let mut raise = all(LtpReq::Lfsr0);
+                *[
+                    &mut raise.lane0,
+                    &mut raise.lane1,
+                    &mut raise.lane2,
+                    &mut raise.lane3,
+                ][lane] = LtpReq::FfeChange;
+                for _ in 0..config.ffe_levels.value() {
+                    sink = sink.round(ltp, raise);
+                }
+            }
+        }
+        if i + 1 < rates.len() {
+            sink = sink.round(ltp, all(LtpReq::RateChange));
+        }
+    }
+    sink = sink.round(ltp, all(LtpReq::None));
+    for _ in 0..config.max_retrains {
+        // LTS:P sees the request to retrain; LTS:3 takes it with its first read, which
+        // leaves one read fewer before the limit, then passes.
+        sink = sink
+            .round(frl_start, all(LtpReq::Lfsr0))
+            .round(ltp - 1, all(LtpReq::None));
+    }
+
+    let clock = SimClock::new();
+    let mut trainer = FrlTrainer::new(sink, SimPhy::new(), clock.clone(), clock.clone());
+    let trained = trainer.train(rates, &config).unwrap();
+    let rate = *rates.last().unwrap();
+    assert_eq!(
+        trained.outcome,
+        if no_timeout {
+            TrainingOutcome::NoTimeoutHold { rate }
+        } else {
+            fallback(FallbackReason::FrlStartTimeout)
+        }
+    );
+    clock.elapsed()
+}
+
+#[test]
+fn the_documented_worst_cases_are_what_the_longest_attempts_take() {
+    let six = [
+        HdmiForumFrl::Rate12Gbps4Lanes,
+        HdmiForumFrl::Rate10Gbps4Lanes,
+        HdmiForumFrl::Rate8Gbps4Lanes,
+        HdmiForumFrl::Rate6Gbps4Lanes,
+        HdmiForumFrl::Rate6Gbps3Lanes,
+        HdmiForumFrl::Rate3Gbps3Lanes,
+    ];
+    // `TrainingConfig`'s "Worst case" and the table in doc/architecture.md, in
+    // milliseconds: one rate, six rates.
+    for (no_timeout, on_ffe_change, one_rate, six_rates) in [
+        (false, OnFfeChange::Continue, 1_900, 2_900),
+        (true, OnFfeChange::Continue, 9_000, 14_000),
+        (false, OnFfeChange::Restart, 4_300, 16_100),
+        (true, OnFfeChange::Restart, 21_000, 80_000),
+    ] {
+        let ms = Duration::from_millis;
+        let case = (no_timeout, on_ffe_change);
+        assert_eq!(
+            worst_case(&six[..1], no_timeout, on_ffe_change),
+            ms(one_rate),
+            "{case:?}"
+        );
+        assert_eq!(
+            worst_case(&six, no_timeout, on_ffe_change),
+            ms(six_rates),
+            "{case:?}"
+        );
+    }
+}

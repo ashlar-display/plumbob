@@ -992,10 +992,11 @@ While the sink sets `FLT_no_timeout`, each of the three limits is `no_timeout_ca
 | Normal limits | 1.9 s | 2.9 s |
 | `FLT_no_timeout` throughout | 9 s | 14 s |
 | `on_ffe_change: Restart`, added | up to 2.4 s | up to 13.2 s |
+| `Restart` under `FLT_no_timeout`, added | up to 12 s | up to 66 s |
 
 The SCDC and PHY operations add their own time, and each wait makes its last read at or
-after its limit. `Restart`'s figures are 200 ms for each of the three raises on each lane at
-each rate. `flt_ready_timeout: None` and `FrlStartWait::Unlimited` have no worst case: the
+after its limit. `Restart`'s figures are one more LTS:3 limit, 200 ms or `no_timeout_cap`,
+for each of the three raises on each lane at each rate. `flt_ready_timeout: None` and `FrlStartWait::Unlimited` have no worst case: the
 wait ends on the sink or the cancel flag.
 
 How a caller keeps a call shorter:

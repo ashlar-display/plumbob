@@ -254,8 +254,9 @@ pub enum OnFfeChange {
 ///
 /// With the defaults, one `train` call takes at most 1.9 s for one rate and 2.9 s for six,
 /// plus the time the bus operations take; 9 s and 14 s while the sink sets
-/// `FLT_no_timeout`. [`OnFfeChange::Restart`] adds up to 2.4 s and 13.2 s. An unlimited
-/// wait has no worst case.
+/// `FLT_no_timeout`. [`OnFfeChange::Restart`] adds up to 2.4 s and 13.2 s, and 12 s and
+/// 66 s while the sink sets `FLT_no_timeout`, where each restart gets the whole
+/// [`no_timeout_cap`](Self::no_timeout_cap). An unlimited wait has no worst case.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrainingConfig {
