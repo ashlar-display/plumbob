@@ -4448,3 +4448,72 @@ fn the_trainer_lends_its_clock() {
     let trainer = FrlTrainer::new(SimSink::new(), SimPhy::new(), clock.clone(), clock);
     assert_eq!(trainer.clock().now(), Timestamp::from_micros(3_000));
 }
+
+#[test]
+fn a_failure_of_any_call_ends_in_lts_l() {
+    let config = TrainingConfig {
+        on_ffe_change: OnFfeChange::Restart,
+        ..TrainingConfig::default()
+    };
+    let ready = || SimSink::new().flt_ready_after(0);
+    // A raise, new restrictions and a retrain that comes with FRL_start.
+    let retraining = || {
+        ready()
+            .round(0, all(LtpReq::FfeChange))
+            .round_with_source_test(0, all(LtpReq::Lfsr0), PRE_SHOOT_ONLY)
+            .round(0, all(LtpReq::None))
+            .round(0, all(LtpReq::Lfsr0))
+            .round(0, all(LtpReq::None))
+            .frl_start_with_round(3)
+            .frl_start_after(0)
+    };
+    // New restrictions while LTS:P waits.
+    let restricted = || {
+        ready()
+            .round(0, all(LtpReq::None))
+            .source_test_after(1, PRE_SHOOT_ONLY)
+            .frl_start_after(2)
+    };
+    let sink_ops = [
+        SinkOp::ReadFltReady,
+        SinkOp::ReadUpdateFlags,
+        SinkOp::ClearUpdateFlags,
+        SinkOp::ReadLtpRequests,
+        SinkOp::ReadSourceTestConfig,
+        SinkOp::WriteConfig0Defaults,
+        SinkOp::WriteFrlConfig,
+    ];
+    let phy_ops = [
+        PhyOp::SetFrlRate,
+        PhyOp::SendLtp,
+        PhyOp::SetFrlOutput,
+        PhyOp::AdjustEqualization,
+    ];
+    let sinks: [&dyn Fn() -> SimSink; 2] = [&retraining, &restricted];
+    for sink in sinks {
+        let mut cases = Vec::new();
+        for nth in 1..=12 {
+            cases.extend(sink_ops.map(|op| (sink().fail_call(op, nth), SimPhy::new())));
+            cases.extend(phy_ops.map(|op| (sink(), SimPhy::new().fail_call(op, nth))));
+        }
+        for (sink, phy) in cases {
+            let (result, events) = one_call(sink, phy, u32::MAX, &[RATE], &config);
+            // Success: the attempt made fewer such calls.
+            assert!(
+                matches!(
+                    result,
+                    Ok(TrainingOutcome::Success { .. })
+                        | Err(TrainingError::Scdc {
+                            exit: TmdsExit::Exited,
+                            ..
+                        })
+                        | Err(TrainingError::Phy {
+                            exit: TmdsExit::Exited,
+                            ..
+                        })
+                ),
+                "{result:?}: {events:?}"
+            );
+        }
+    }
+}

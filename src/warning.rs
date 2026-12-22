@@ -202,6 +202,8 @@ mod tests {
             reason: FallbackReason::TrainingTimeout,
         });
         trained.observe(&undefined(0, 0x9, true));
+        // A second kind, for the loop to pass over.
+        trained.observe(&TrainingEventKind::FrlStartNotSeen { polls: 1 });
         for warning in trained.warnings_mut() {
             if let TrainingWarning::UndefinedLtpRequest { count, .. } = warning {
                 *count = u32::MAX;
