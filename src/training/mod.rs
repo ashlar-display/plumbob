@@ -1,9 +1,11 @@
 use core::future::Future;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
+use core::time::Duration;
 
 use display_types::cea861::hdmi_forum::HdmiForumFrl;
 use hdmi_hal::phy::{EqParams, FrlOutput, FrlPhy, LanePatterns};
+use hdmi_hal::time::{Clock, Delay, Timestamp};
 
 use crate::lts::{self, TrainingIo};
 use crate::scdc::ScdcClient;
@@ -22,17 +24,17 @@ use alloc::vec::Vec;
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FallbackReason {
-    /// LTS:2: `FLT_ready` did not assert within the poll limit.
+    /// LTS:2: `FLT_ready` did not assert in time.
     FltReadyTimeout,
-    /// LTS:3: the lanes did not pass within the poll limit.
+    /// LTS:3: the lanes did not pass in time.
     TrainingTimeout,
-    /// LTS:P: `FRL_start` did not assert within the poll limit.
+    /// LTS:P: `FRL_start` did not assert in time, under [`FrlStartWait::Fail`].
     FrlStartTimeout,
     /// LTS:4: the sink requested a lower rate than the last one in the list.
     RatesExhausted,
     /// LTS:P: the sink requested retraining (`FLT_update`) after
     /// [`TrainingConfig::max_retrains`] retrains had been used. Also under
-    /// `FLT_no_timeout`, where the poll limits would hold the link instead.
+    /// `FLT_no_timeout`, where the time limits would hold the link instead.
     RetrainsExhausted,
 }
 
@@ -53,7 +55,7 @@ pub enum TrainingOutcome {
         reason: FallbackReason,
     },
     /// The sink set `FLT_no_timeout` — it is under compliance test — and plumbob's
-    /// [`no_timeout_poll_cap`](TrainingConfig::no_timeout_poll_cap) ran out. The test
+    /// [`no_timeout_cap`](TrainingConfig::no_timeout_cap) ran out. The test
     /// equipment is in control of the link, so plumbob leaves it as it is, with no LTS:L:
     /// in LTS:3 or LTS:P the PHY and `Config_1` stay at `rate`; in LTS:2 nothing has been
     /// configured yet. The caller decides what comes next — keep the link up for the test,
@@ -155,16 +157,64 @@ pub struct ExitError<ScdcErr, PhyErr> {
     pub phy: Option<PhyErr>,
 }
 
+/// How long LTS:P waits for `FRL_start`, and what happens when it does not come.
+///
+/// Existing sources disagree: some fail the attempt, some keep waiting, one sends video
+/// all the same.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrlStartWait {
+    /// Wait this long, then fall back with [`FallbackReason::FrlStartTimeout`].
+    Fail(Duration),
+    /// Wait this long, then end in [`TrainingOutcome::Success`] without `FRL_start`, with a
+    /// [`TrainingWarning::FrlStartNotSeen`](crate::TrainingWarning::FrlStartNotSeen).
+    Proceed(Duration),
+    /// Wait until the sink sets `FRL_start` or asks to retrain. A sink that does neither
+    /// keeps the call from returning.
+    Unlimited,
+}
+
+impl FrlStartWait {
+    pub(crate) fn limit(self) -> Option<Duration> {
+        match self {
+            Self::Fail(limit) | Self::Proceed(limit) => Some(limit),
+            Self::Unlimited => None,
+        }
+    }
+}
+
+/// What a TxFFE raise does to LTS:3's time.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnFfeChange {
+    /// LTS:3 goes on; its time still runs from its entry.
+    Continue,
+    /// Write `Config_1` again and start LTS:3's time again, as the HiSilicon SDK does.
+    /// There are at most as many restarts as the levels can be raised.
+    Restart,
+}
+
 /// Per-attempt training configuration.
 ///
-/// Construct via [`TrainingConfig::default`] and override fields as needed. Poll limits
-/// are exact counts: N means exactly N polls before the state gives up. The defaults
-/// assume one poll every 2 ms.
+/// Construct via [`TrainingConfig::default`] and override fields as needed.
 ///
-/// One `train` call makes at most `flt_ready_polls + (n_rates + max_retrains) × ltp_polls
-/// + (max_retrains + 1) × frl_start_polls` polls, each limit replaced by
-/// `no_timeout_poll_cap` while the sink sets `FLT_no_timeout`: 850 to 1350 polls with the
-/// defaults for one to six rates, 4500 to 7000 under `FLT_no_timeout`.
+/// # Waits
+///
+/// LTS:2, LTS:3 and LTS:P each read the sink at once, then every
+/// [`poll_interval`](Self::poll_interval) until their limit. The read made at or after the
+/// limit is the last. Times are measured on the [`Clock`] the trainer was given.
+///
+/// A limited wait also ends after
+/// [`MAX_READS_WITHOUT_PROGRESS`](crate::lts::MAX_READS_WITHOUT_PROGRESS) reads in a row
+/// over which the clock did not advance, so a stopped clock cannot hang training; the
+/// timeout event then has `clock_stalled` set.
+///
+/// # Worst case
+///
+/// With the defaults, one `train` call takes at most 1.9 s for one rate and 2.9 s for six,
+/// plus the time the bus operations take; 9 s and 14 s while the sink sets
+/// `FLT_no_timeout`. [`OnFfeChange::Restart`] adds up to 2.4 s and 13.2 s. An unlimited
+/// wait has no worst case.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrainingConfig {
@@ -174,24 +224,30 @@ pub struct TrainingConfig {
     /// source does not advertise levels it cannot deliver; requests to raise a level are
     /// then not acted on.
     pub ffe_levels: FfeLevels,
-    /// Poll limit for `FLT_ready` in LTS:2. Default 50 (100 ms at 2 ms per poll).
-    pub flt_ready_polls: u32,
-    /// Poll limit for LTS:3. Default 100 (200 ms at 2 ms per poll).
-    pub ltp_polls: u32,
-    /// Poll limit for `FRL_start` in LTS:P. Default 100 (200 ms at 2 ms per poll, the
-    /// `FRL_start` wait of the AMD and Intel drivers).
-    pub frl_start_polls: u32,
-    /// The LTS:2, LTS:3 and LTS:P poll limit while the sink sets `FLT_no_timeout`. When it
-    /// runs out the attempt ends with [`TrainingOutcome::NoTimeoutHold`], leaving the link
-    /// as it is. Default 500 (1 s at 2 ms per poll, the AMD driver's cap).
-    pub no_timeout_poll_cap: u32,
+    /// How long LTS:2 waits for `FLT_ready`; `None` waits without limit, as the Amlogic
+    /// driver does. Default 300 ms.
+    pub flt_ready_timeout: Option<Duration>,
+    /// How long LTS:3 has to pass, from its entry; a lower rate or a retrain starts it
+    /// again. Default 200 ms.
+    pub ltp_timeout: Duration,
+    /// How long LTS:P waits for `FRL_start`. Default `Fail` after 200 ms.
+    pub frl_start: FrlStartWait,
+    /// The limit of the LTS:2, LTS:3 and LTS:P waits while the sink sets `FLT_no_timeout`,
+    /// over the same start, unlimited waits included. When it runs out the attempt ends
+    /// with [`TrainingOutcome::NoTimeoutHold`], leaving the link as it is. Default 1 s,
+    /// plumbob's own choice.
+    pub no_timeout_cap: Duration,
+    /// The time between two reads of a wait. Zero reads back to back. Default 2 ms.
+    pub poll_interval: Duration,
+    /// What a TxFFE raise does to LTS:3's time. Default [`OnFfeChange::Continue`].
+    pub on_ffe_change: OnFfeChange,
     /// How many times one `train` call returns from LTS:P to LTS:3 when the sink requests
     /// retraining (`FLT_update`). The next request after that ends the attempt with
     /// [`FallbackReason::RetrainsExhausted`]; 0 falls back on the first one. Default 3,
     /// the number of retries the AMD driver allows a failed procedure (it reruns the whole
     /// procedure rather than LTS:3).
     ///
-    /// Unlike the poll limits, this bound holds under `FLT_no_timeout` as well: it is what
+    /// Unlike the time limits, this bound holds under `FLT_no_timeout` as well: it is what
     /// guarantees that the LTS:P ↔ LTS:3 cycle ends, so exhausting it falls back rather
     /// than ending in [`TrainingOutcome::NoTimeoutHold`]. A compliance test that needs
     /// more retrains raises it.
@@ -208,10 +264,12 @@ impl Default for TrainingConfig {
     fn default() -> Self {
         Self {
             ffe_levels: FfeLevels::new(3).expect("3 is a valid FFE level"),
-            flt_ready_polls: 50,
-            ltp_polls: 100,
-            frl_start_polls: 100,
-            no_timeout_poll_cap: 500,
+            flt_ready_timeout: Some(Duration::from_millis(300)),
+            ltp_timeout: Duration::from_millis(200),
+            frl_start: FrlStartWait::Fail(Duration::from_millis(200)),
+            no_timeout_cap: Duration::from_secs(1),
+            poll_interval: Duration::from_millis(2),
+            on_ffe_change: OnFfeChange::Continue,
             max_retrains: 3,
             exit_to_tmds_on_error: true,
         }
@@ -220,24 +278,37 @@ impl Default for TrainingConfig {
 
 type Error<C, P> = TrainingError<<C as ScdcClient>::Error, <P as FrlPhy>::Error>;
 
-/// The central training type. Owns an `ScdcClient` and an `FrlPhy`.
+/// The central training type. Owns an `ScdcClient`, an `FrlPhy`, and the [`Clock`] and
+/// [`Delay`] its waits run on.
 ///
 /// Reusable across training attempts; use [`into_parts`](Self::into_parts) to recover
-/// the SCDC client and PHY when training is finished.
-pub struct FrlTrainer<C, P> {
+/// the parts when training is finished.
+pub struct FrlTrainer<C, P, K, D> {
     scdc: C,
     phy: P,
+    clock: K,
+    delay: D,
 }
 
-impl<C: ScdcClient, P: FrlPhy> FrlTrainer<C, P> {
-    /// Constructs a new `FrlTrainer` owning the given SCDC client and PHY.
-    pub fn new(scdc: C, phy: P) -> Self {
-        Self { scdc, phy }
+impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay> FrlTrainer<C, P, K, D> {
+    /// Constructs a new `FrlTrainer` owning the given parts.
+    pub fn new(scdc: C, phy: P, clock: K, delay: D) -> Self {
+        Self {
+            scdc,
+            phy,
+            clock,
+            delay,
+        }
     }
 
-    /// Consumes the trainer and returns the SCDC client and PHY.
-    pub fn into_parts(self) -> (C, P) {
-        (self.scdc, self.phy)
+    /// Consumes the trainer and returns the SCDC client, PHY, clock and delay.
+    pub fn into_parts(self) -> (C, P, K, D) {
+        (self.scdc, self.phy, self.clock, self.delay)
+    }
+
+    /// The clock the waits are measured on.
+    pub fn clock(&self) -> &K {
+        &self.clock
     }
 
     /// The SCDC client.
@@ -274,6 +345,8 @@ impl<C: ScdcClient, P: FrlPhy> FrlTrainer<C, P> {
         let mut io = SyncIo {
             scdc: &mut self.scdc,
             phy: &mut self.phy,
+            clock: &self.clock,
+            delay: &mut self.delay,
         };
         block_on(lts::exit_to_tmds(&mut io, &mut |_| {}))
     }
@@ -342,19 +415,23 @@ impl<C: ScdcClient, P: FrlPhy> FrlTrainer<C, P> {
         let mut io = SyncIo {
             scdc: &mut self.scdc,
             phy: &mut self.phy,
+            clock: &self.clock,
+            delay: &mut self.delay,
         };
         block_on(lts::run(&mut io, rates, config, record))
     }
 }
 
-/// [`TrainingIo`] over a sync `ScdcClient` and `FrlPhy`. Each operation is the sync call
-/// itself, so its future is ready the first time it is polled.
-struct SyncIo<'a, C, P> {
+/// [`TrainingIo`] over a sync `ScdcClient`, `FrlPhy`, `Clock` and `Delay`. Each operation
+/// is the sync call itself, so its future is ready the first time it is polled.
+struct SyncIo<'a, C, P, K, D> {
     scdc: &'a mut C,
     phy: &'a mut P,
+    clock: &'a K,
+    delay: &'a mut D,
 }
 
-impl<C: ScdcClient, P: FrlPhy> TrainingIo for SyncIo<'_, C, P> {
+impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay> TrainingIo for SyncIo<'_, C, P, K, D> {
     type ScdcError = C::Error;
     type PhyError = P::Error;
 
@@ -400,6 +477,14 @@ impl<C: ScdcClient, P: FrlPhy> TrainingIo for SyncIo<'_, C, P> {
 
     async fn adjust_equalization(&mut self, params: EqParams) -> Result<(), P::Error> {
         self.phy.adjust_equalization(params)
+    }
+
+    fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    async fn delay(&mut self, duration: Duration) {
+        self.delay.delay(duration);
     }
 }
 

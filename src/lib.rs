@@ -31,7 +31,8 @@ mod warning;
 
 pub use scdc::ScdcClient;
 pub use training::{
-    ExitError, FallbackReason, FrlTrainer, TmdsExit, TrainingConfig, TrainingError, TrainingOutcome,
+    ExitError, FallbackReason, FrlStartWait, FrlTrainer, OnFfeChange, TmdsExit, TrainingConfig,
+    TrainingError, TrainingOutcome,
 };
 pub use types::{
     ClearableUpdateFlags, FfeLevels, FrlConfig, LtpReq, LtpRequests, SourceTestConfig, UpdateFlags,
@@ -47,6 +48,8 @@ pub use hdmi_hal::phy::{
     EqParams, FrlOutput, FrlPhy, LaneEqParams, LanePatterns, LtpPattern, TxFfeLevel,
     TxFfeRestrictions,
 };
+/// The clock and delay `FrlTrainer` waits on, re-exported from `hdmi-hal`.
+pub use hdmi_hal::time::{Clock, Delay, Timestamp};
 #[cfg(feature = "alloc")]
 pub use trace::TrainingTrace;
 pub use warning::{MAX_WARNINGS, Trained, TrainingWarning};

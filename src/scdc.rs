@@ -22,13 +22,6 @@ use crate::types::{ClearableUpdateFlags, FrlConfig, LtpRequests, SourceTestConfi
 ///   an error corrupts the state machine: a zeroed [`LtpRequests`] reads as every lane
 ///   passing training.
 ///
-/// - **Polling cadence.** plumbob polls [`read_flt_ready`](Self::read_flt_ready) in
-///   LTS:2 and [`read_update_flags`](Self::read_update_flags) in LTS:3 and LTS:P in a
-///   tight loop bounded by the poll limits in `TrainingConfig`. The implementer controls
-///   how long each call takes and therefore how much wall time a poll represents; the
-///   default limits assume one poll every 2 ms. Sleeping or yielding inside these
-///   methods is the correct place to enforce that interval.
-///
 /// - **Stopping early.** The polled methods are also where a wall-clock deadline, a
 ///   cancel flag or any other reason to stop belongs. Return one error of your own from a
 ///   polled read, then let every later call through: training stops, LTS:L turns FRL off

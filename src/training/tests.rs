@@ -1,13 +1,20 @@
 extern crate std;
+use core::time::Duration;
 use std::vec::Vec;
 
-use super::sim::{Call, Log, PhyCall, PhyOp, SimPhy, SimSink, SinkCall, SinkOp, all};
+use super::sim::{Call, Log, PhyCall, PhyOp, SimClock, SimPhy, SimSink, SinkCall, SinkOp, all};
 use super::*;
 use crate::lts::{FLT_UPDATE, FRL_START, Lanes, SOURCE_TEST_UPDATE};
 use crate::types::LtpReq;
 use crate::types::SourceTestConfig;
 use crate::warning::{Trained, TrainingWarning};
 use hdmi_hal::phy::{LtpPattern, TxFfeRestrictions};
+use hdmi_hal::time::Timestamp;
+
+/// The limit under which a wait makes exactly `n` reads at the default 2 ms interval.
+fn reads(n: u32) -> Duration {
+    Duration::from_millis(2) * (n - 1)
+}
 
 const RATE: HdmiForumFrl = HdmiForumFrl::Rate6Gbps4Lanes;
 
@@ -34,14 +41,20 @@ const READ_FRL_START: UpdateFlags =
 
 const NO_TIMEOUT: SourceTestConfig = SourceTestConfig::new(false, false, false, true, false, false);
 
+/// A trainer whose clock and delay share one simulated time.
+fn trainer<C: ScdcClient, P: FrlPhy>(scdc: C, phy: P) -> FrlTrainer<C, P, SimClock, SimClock> {
+    let clock = SimClock::new();
+    FrlTrainer::new(scdc, phy, clock.clone(), clock)
+}
+
 fn run(
     sink: SimSink,
     rates: &[HdmiForumFrl],
     config: &TrainingConfig,
 ) -> (TrainingOutcome, SimSink, SimPhy) {
-    let mut trainer = FrlTrainer::new(sink, SimPhy::new());
+    let mut trainer = trainer(sink, SimPhy::new());
     let outcome = trainer.train(rates, config).unwrap().outcome;
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     (outcome, sink, phy)
 }
 
@@ -122,10 +135,13 @@ fn count(sink: &SimSink, call: fn(&SinkCall) -> bool) -> usize {
 fn training_config_defaults() {
     let config = TrainingConfig::default();
     assert_eq!(config.ffe_levels, FfeLevels::new(3).unwrap());
-    assert_eq!(config.flt_ready_polls, 50);
-    assert_eq!(config.ltp_polls, 100);
-    assert_eq!(config.frl_start_polls, 100);
-    assert_eq!(config.no_timeout_poll_cap, 500);
+    let ms = Duration::from_millis;
+    assert_eq!(config.flt_ready_timeout, Some(ms(300)));
+    assert_eq!(config.ltp_timeout, ms(200));
+    assert_eq!(config.frl_start, FrlStartWait::Fail(ms(200)));
+    assert_eq!(config.no_timeout_cap, ms(1000));
+    assert_eq!(config.poll_interval, ms(2));
+    assert_eq!(config.on_ffe_change, OnFfeChange::Continue);
     assert_eq!(config.max_retrains, 3);
     assert!(config.exit_to_tmds_on_error);
 }
@@ -223,12 +239,12 @@ fn train_at_rate_is_train_with_one_rate() {
             .round(0, all(LtpReq::None))
             .frl_start_after(0)
     };
-    let mut trainer = FrlTrainer::new(sink(), SimPhy::new());
+    let mut trainer = trainer(sink(), SimPhy::new());
     let outcome = trainer
         .train_at_rate(RATE, &TrainingConfig::default())
         .unwrap()
         .outcome;
-    let (at_rate, _) = trainer.into_parts();
+    let (at_rate, ..) = trainer.into_parts();
     let (expected, list, _) = run(sink(), &[RATE], &TrainingConfig::default());
     assert_eq!(outcome, expected);
     assert_eq!(at_rate.calls, list.calls);
@@ -249,14 +265,14 @@ fn a_rate_list_the_procedure_cannot_run_is_rejected_without_io() {
         ),
     ];
     for (rates, index, rate) in cases {
-        let mut trainer = FrlTrainer::new(SimSink::new().flt_ready_after(0), SimPhy::new());
+        let mut trainer = trainer(SimSink::new().flt_ready_after(0), SimPhy::new());
         let result = trainer.train(rates, &TrainingConfig::default());
         assert_eq!(
             result,
             Err(TrainingError::InvalidRates { index, rate }),
             "{rates:?}"
         );
-        let (sink, phy) = trainer.into_parts();
+        let (sink, phy, ..) = trainer.into_parts();
         assert!(sink.calls.is_empty(), "{rates:?}");
         assert!(phy.calls.is_empty(), "{rates:?}");
     }
@@ -287,10 +303,10 @@ fn every_rate_in_descending_order_is_accepted() {
 
 #[test]
 fn an_empty_rate_list_is_rejected_without_io() {
-    let mut trainer = FrlTrainer::new(SimSink::new(), SimPhy::new());
+    let mut trainer = trainer(SimSink::new(), SimPhy::new());
     let result = trainer.train(&[], &TrainingConfig::default());
     assert_eq!(result, Err(TrainingError::NoRates));
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     assert!(sink.calls.is_empty());
     assert!(phy.calls.is_empty());
 }
@@ -324,7 +340,7 @@ fn the_trace_records_every_source_test_bit() {
     // TxFFE pre-shoot only (passed to the PHY), DSC_FRL_Max and FRL_Max (the caller's).
     let config = SourceTestConfig::new(true, false, false, false, true, true);
     let sink = full_sink().source_test(config);
-    let mut trainer = FrlTrainer::new(sink, SimPhy::new());
+    let mut trainer = trainer(sink, SimPhy::new());
     let mut events = Vec::new();
     let result = trainer.train_with_events(&[RATE], &TrainingConfig::default(), &mut |event| {
         events.push(event)
@@ -341,7 +357,7 @@ fn the_trace_records_every_source_test_bit() {
 #[test]
 fn flt_ready_timeout_after_exactly_the_poll_limit() {
     let config = TrainingConfig {
-        flt_ready_polls: 5,
+        flt_ready_timeout: Some(reads(5)),
         ..TrainingConfig::default()
     };
     let (outcome, sink, _) = run(SimSink::new(), &[RATE], &config);
@@ -352,7 +368,7 @@ fn flt_ready_timeout_after_exactly_the_poll_limit() {
 #[test]
 fn flt_ready_on_the_last_allowed_poll_continues() {
     let config = TrainingConfig {
-        flt_ready_polls: 5,
+        flt_ready_timeout: Some(reads(5)),
         ..TrainingConfig::default()
     };
     let sink = SimSink::new()
@@ -599,7 +615,7 @@ fn a_reserved_request_keeps_the_lanes_state() {
 #[test]
 fn a_reserved_request_is_neither_a_pass_nor_a_rate_change() {
     let config = TrainingConfig {
-        ltp_polls: 3,
+        ltp_timeout: reads(3),
         ..TrainingConfig::default()
     };
     for other in [LtpReq::None, LtpReq::RateChange] {
@@ -662,7 +678,7 @@ fn undefined_requests_are_returned_as_warnings() {
         )
         .round(0, all(LtpReq::None))
         .frl_start_after(0);
-    let trained = FrlTrainer::new(sink, SimPhy::new())
+    let trained = trainer(sink, SimPhy::new())
         .train(&[rate], &TrainingConfig::default())
         .unwrap();
     assert_eq!(
@@ -704,7 +720,7 @@ fn an_undefined_value_on_the_passing_round_is_reported() {
             ),
         )
         .frl_start_after(0);
-    let trained = FrlTrainer::new(sink, SimPhy::new())
+    let trained = trainer(sink, SimPhy::new())
         .train(&[rate], &TrainingConfig::default())
         .unwrap();
     let warning = TrainingWarning::UndefinedLtpRequest {
@@ -719,13 +735,13 @@ fn an_undefined_value_on_the_passing_round_is_reported() {
 #[test]
 fn a_fallback_carries_its_warnings() {
     let config = TrainingConfig {
-        ltp_polls: 2,
+        ltp_timeout: reads(2),
         ..TrainingConfig::default()
     };
     let sink = SimSink::new()
         .flt_ready_after(0)
         .round(0, all(LtpReq::Reserved(0xA)));
-    let trained = FrlTrainer::new(sink, SimPhy::new())
+    let trained = trainer(sink, SimPhy::new())
         .train(&[RATE], &config)
         .unwrap();
     assert_eq!(trained.outcome, fallback(FallbackReason::TrainingTimeout));
@@ -739,7 +755,7 @@ fn a_clean_attempt_has_no_warnings() {
         .round(0, all(LtpReq::Lfsr0))
         .round(0, all(LtpReq::None))
         .frl_start_after(0);
-    let trained = FrlTrainer::new(sink, SimPhy::new())
+    let trained = trainer(sink, SimPhy::new())
         .train(&[RATE], &TrainingConfig::default())
         .unwrap();
     assert_eq!(trained.iter_warnings().count(), 0);
@@ -778,7 +794,7 @@ fn a_rate_change_on_some_lanes_keeps_their_state() {
 #[test]
 fn training_timeout_after_exactly_the_poll_limit() {
     let config = TrainingConfig {
-        ltp_polls: 7,
+        ltp_timeout: reads(7),
         ..TrainingConfig::default()
     };
     let sink = SimSink::new().flt_ready_after(0);
@@ -794,7 +810,7 @@ fn training_timeout_after_exactly_the_poll_limit() {
 #[test]
 fn polls_that_see_an_update_count_towards_the_limit() {
     let config = TrainingConfig {
-        ltp_polls: 3,
+        ltp_timeout: reads(3),
         ..TrainingConfig::default()
     };
     let sink = SimSink::new()
@@ -912,7 +928,7 @@ fn a_rate_change_can_move_to_three_lanes() {
 #[test]
 fn each_rate_gets_a_fresh_poll_limit() {
     let config = TrainingConfig {
-        ltp_polls: 3,
+        ltp_timeout: reads(3),
         ..TrainingConfig::default()
     };
     let sink = SimSink::new()
@@ -979,8 +995,8 @@ fn a_fallback_clears_a_pending_flt_update() {
 #[test]
 fn every_timeout_ends_in_tmds() {
     let config = TrainingConfig {
-        ltp_polls: 2,
-        frl_start_polls: 2,
+        ltp_timeout: reads(2),
+        frl_start: FrlStartWait::Fail(reads(2)),
         ..TrainingConfig::default()
     };
     let flt_ready = SimSink::new();
@@ -997,11 +1013,11 @@ fn every_timeout_ends_in_tmds() {
 
 /// Runs `sink` and `phy` over [`RATE`] with the default config.
 fn run_with(sink: SimSink, phy: SimPhy) -> (Result<TrainingOutcome, Error>, SimSink, SimPhy) {
-    let mut trainer = FrlTrainer::new(sink, phy);
+    let mut trainer = trainer(sink, phy);
     let result = trainer
         .train(&[RATE], &TrainingConfig::default())
         .map(|trained| trained.outcome);
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     (result, sink, phy)
 }
 
@@ -1111,7 +1127,7 @@ fn lts_l_reports_each_ends_error() {
 #[test]
 fn flt_no_timeout_suspends_the_flt_ready_limit() {
     let config = TrainingConfig {
-        flt_ready_polls: 2,
+        flt_ready_timeout: Some(reads(2)),
         ..TrainingConfig::default()
     };
     let sink = SimSink::new()
@@ -1137,11 +1153,11 @@ fn flt_no_timeout_holds_for_every_attempt_while_it_is_set() {
     // A tester sets FLT_no_timeout once and leaves it: Source_Test_Update is cleared by
     // the first attempt, but the second must still see the setting.
     let config = TrainingConfig {
-        flt_ready_polls: 2,
-        no_timeout_poll_cap: 5,
+        flt_ready_timeout: Some(reads(2)),
+        no_timeout_cap: reads(5),
         ..TrainingConfig::default()
     };
-    let mut trainer = FrlTrainer::new(SimSink::new().source_test(NO_TIMEOUT), SimPhy::new());
+    let mut trainer = trainer(SimSink::new().source_test(NO_TIMEOUT), SimPhy::new());
     for _ in 0..2 {
         let trained = trainer.train(&[RATE], &config).unwrap();
         assert_eq!(
@@ -1149,7 +1165,7 @@ fn flt_no_timeout_holds_for_every_attempt_while_it_is_set() {
             TrainingOutcome::NoTimeoutHold { rate: RATE }
         );
     }
-    let (sink, _) = trainer.into_parts();
+    let (sink, ..) = trainer.into_parts();
     let polls = count(&sink, |c| matches!(c, SinkCall::ReadFltReady(_)));
     assert_eq!(
         polls,
@@ -1165,7 +1181,7 @@ fn flt_no_timeout_holds_for_every_attempt_while_it_is_set() {
 #[test]
 fn the_no_timeout_cap_holds_the_link_in_every_state() {
     let config = TrainingConfig {
-        no_timeout_poll_cap: 3,
+        no_timeout_cap: reads(3),
         ..TrainingConfig::default()
     };
     let lts_2 = SimSink::new().source_test(NO_TIMEOUT);
@@ -1195,8 +1211,8 @@ fn the_no_timeout_cap_holds_the_link_in_every_state() {
 #[test]
 fn the_no_timeout_cap_is_the_limit_in_lts_p() {
     let config = TrainingConfig {
-        frl_start_polls: 2,
-        no_timeout_poll_cap: 7,
+        frl_start: FrlStartWait::Fail(reads(2)),
+        no_timeout_cap: reads(7),
         ..TrainingConfig::default()
     };
     let sink = SimSink::new()
@@ -1217,7 +1233,7 @@ fn the_no_timeout_cap_is_the_limit_in_lts_p() {
 #[test]
 fn without_flt_no_timeout_lts_p_still_falls_back() {
     let config = TrainingConfig {
-        frl_start_polls: 2,
+        frl_start: FrlStartWait::Fail(reads(2)),
         ..TrainingConfig::default()
     };
     let sink = SimSink::new()
@@ -1231,7 +1247,7 @@ fn without_flt_no_timeout_lts_p_still_falls_back() {
 #[test]
 fn flt_no_timeout_set_during_lts_3_suspends_its_limit() {
     let config = TrainingConfig {
-        ltp_polls: 2,
+        ltp_timeout: reads(2),
         ..TrainingConfig::default()
     };
     let sink = SimSink::new()
@@ -1416,13 +1432,13 @@ fn an_unchanged_restriction_is_not_sent_again() {
 
 /// The events of one attempt, with the PHY's calls.
 fn train_events(sink: SimSink) -> (TrainingOutcome, Vec<TrainingEvent>, SimSink, SimPhy) {
-    let mut trainer = FrlTrainer::new(sink, SimPhy::new());
+    let mut trainer = trainer(sink, SimPhy::new());
     let mut events = Vec::new();
     let outcome = trainer
         .train_with_events(&[RATE], &TrainingConfig::default(), &mut |e| events.push(e))
         .unwrap()
         .outcome;
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     (outcome, events, sink, phy)
 }
 
@@ -1496,7 +1512,7 @@ fn a_source_test_update_in_lts_p_is_handled_before_frl_start() {
 #[test]
 fn frl_start_timeout_after_exactly_the_poll_limit() {
     let config = TrainingConfig {
-        frl_start_polls: 4,
+        frl_start: FrlStartWait::Fail(reads(4)),
         ..TrainingConfig::default()
     };
     let sink = SimSink::new()
@@ -1902,7 +1918,7 @@ fn a_deadline_on_lts_l_s_read_is_not_failed_by_a_client_that_follows_the_rule() 
     // LTS:3 times out after 3 polls; the polled reads are LTS:2's `Update_0` read,
     // `FLT_ready`, the 3 LTS:3 polls, then LTS:L's read: the deadline lands on the 6th.
     let config = TrainingConfig {
-        ltp_polls: 3,
+        ltp_timeout: reads(3),
         ..TrainingConfig::default()
     };
     let run = |follow_the_rule| {
@@ -1916,9 +1932,9 @@ fn a_deadline_on_lts_l_s_read_is_not_failed_by_a_client_that_follows_the_rule() 
             exiting: false,
             follow_the_rule,
         };
-        let mut trainer = FrlTrainer::new(client, SimPhy::new());
+        let mut trainer = trainer(client, SimPhy::new());
         let result = trainer.train(&[RATE], &config).map(|t| t.outcome);
-        let (client, phy) = trainer.into_parts();
+        let (client, phy, ..) = trainer.into_parts();
         (result, client, phy)
     };
 
@@ -1973,14 +1989,14 @@ fn exit_to_tmds_on_error_off_leaves_both_ends_as_they_were() {
         exit_to_tmds_on_error: false,
         ..TrainingConfig::default()
     };
-    let mut trainer = FrlTrainer::new(
+    let mut trainer = trainer(
         full_sink().fail_call(SinkOp::ReadLtpRequests, 1),
         SimPhy::new(),
     );
     let result = trainer.train(&[RATE], &config);
     let exit = TmdsExit::Skipped;
     assert_eq!(result, Err(TrainingError::Scdc { error: (), exit }));
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     assert_eq!(frl_configs(&sink), [RATE]);
     assert_eq!(phy_rates(&phy), [RATE]);
 }
@@ -1996,11 +2012,11 @@ fn an_error_under_flt_no_timeout_holds_the_link() {
         .round(0, all(LtpReq::None))
         .frl_start_after(0)
         .fail_call(SinkOp::ReadLtpRequests, 1);
-    let mut trainer = FrlTrainer::new(sink, SimPhy::new());
+    let mut trainer = trainer(sink, SimPhy::new());
     let result = trainer.train(&[RATE], &TrainingConfig::default());
     let exit = TmdsExit::HeldUnderTest;
     assert_eq!(result, Err(TrainingError::Scdc { error: (), exit }));
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     // No LTS:L: the rate stays configured on both ends.
     assert_eq!(frl_configs(&sink), [RATE]);
     assert_eq!(phy_rates(&phy), [RATE]);
@@ -2017,7 +2033,7 @@ fn opting_out_of_lts_l_reports_skipped_under_flt_no_timeout_too() {
         .flt_ready_after(0)
         .round(0, all(LtpReq::Lfsr0))
         .fail_call(SinkOp::ReadLtpRequests, 1);
-    let mut trainer = FrlTrainer::new(sink, SimPhy::new());
+    let mut trainer = trainer(sink, SimPhy::new());
     let result = trainer.train(&[RATE], &config);
     let exit = TmdsExit::Skipped;
     assert_eq!(result, Err(TrainingError::Scdc { error: (), exit }));
@@ -2027,7 +2043,7 @@ fn opting_out_of_lts_l_reports_skipped_under_flt_no_timeout_too() {
 fn an_error_after_flt_no_timeout_clears_exits_to_tmds() {
     // The flag follows the last read: set at the start, cleared in LTS:3, then an error.
     let config = TrainingConfig {
-        ltp_polls: 5,
+        ltp_timeout: reads(5),
         ..TrainingConfig::default()
     };
     let sink = SimSink::new()
@@ -2037,11 +2053,11 @@ fn an_error_after_flt_no_timeout_clears_exits_to_tmds() {
         .round(0, all(LtpReq::None))
         .frl_start_after(0)
         .fail_call(SinkOp::ReadLtpRequests, 2);
-    let mut trainer = FrlTrainer::new(sink, SimPhy::new());
+    let mut trainer = trainer(sink, SimPhy::new());
     let result = trainer.train(&[RATE], &config);
     let exit = TmdsExit::Exited;
     assert_eq!(result, Err(TrainingError::Scdc { error: (), exit }));
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     assert_in_tmds(&sink, &phy);
 }
 
@@ -2049,7 +2065,7 @@ fn an_error_after_flt_no_timeout_clears_exits_to_tmds() {
 
 #[test]
 fn the_trainer_gives_access_to_its_client_and_phy() {
-    let mut trainer = FrlTrainer::new(SimSink::new(), SimPhy::new());
+    let mut trainer = trainer(SimSink::new(), SimPhy::new());
     // Starting video after training goes through the PHY the trainer holds.
     trainer.phy_mut().set_frl_output(FrlOutput::Active).unwrap();
     trainer.scdc_mut().read_flt_ready().unwrap();
@@ -2064,9 +2080,9 @@ fn the_trainer_gives_access_to_its_client_and_phy() {
 
 #[test]
 fn exit_to_tmds_performs_lts_l() {
-    let mut trainer = FrlTrainer::new(SimSink::new(), SimPhy::new());
+    let mut trainer = trainer(SimSink::new(), SimPhy::new());
     assert_eq!(trainer.exit_to_tmds(), Ok(()));
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     assert_eq!(
         phy.calls,
         [
@@ -2092,34 +2108,38 @@ fn exit_to_tmds_takes_down_a_link_left_by_an_error() {
         exit_to_tmds_on_error: false,
         ..TrainingConfig::default()
     };
-    let mut trainer = FrlTrainer::new(
+    let mut trainer = trainer(
         full_sink().fail_call(SinkOp::ReadLtpRequests, 1),
         SimPhy::new(),
     );
     assert!(trainer.train(&[RATE], &config).is_err());
     assert_eq!(trainer.exit_to_tmds(), Ok(()));
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     assert_in_tmds(&sink, &phy);
 }
 
 #[test]
 fn exit_to_tmds_reports_each_ends_error() {
-    let mut trainer = FrlTrainer::new(
+    let mut trainer = trainer(
         SimSink::new().fail(SinkOp::ReadUpdateFlags),
         SimPhy::new().fail(PhyOp::SendLtp),
     );
     assert_eq!(trainer.exit_to_tmds(), Err(exit_error(true, true)));
     // The failed steps did not stop the others.
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     assert_in_tmds(&sink, &phy);
 }
 
 #[test]
 fn lts_exit_to_tmds_records_its_event() {
     let (mut scdc, mut phy) = (SimSink::new(), SimPhy::new().fail(PhyOp::SetFrlRate));
+    let clock = SimClock::new();
+    let mut delay = clock.clone();
     let mut io = SyncIo {
         scdc: &mut scdc,
         phy: &mut phy,
+        clock: &clock,
+        delay: &mut delay,
     };
     let mut events = Vec::new();
     let result = block_on(crate::lts::exit_to_tmds(&mut io, &mut |event| {
@@ -2143,7 +2163,7 @@ fn train_with_events_reports_each_event_as_it_occurs() {
         .round(0, all(LtpReq::None))
         .frl_start_after(0);
     let mut events = Vec::new();
-    let trained = FrlTrainer::new(sink, SimPhy::new())
+    let trained = trainer(sink, SimPhy::new())
         .train_with_events(&[RATE], &TrainingConfig::default(), &mut |event| {
             events.push(event)
         })
@@ -2173,7 +2193,7 @@ fn train_with_events_reports_each_event_as_it_occurs() {
 fn lts_l_after_an_error_is_recorded() {
     let events = |sink: SimSink, phy: SimPhy| {
         let mut events = Vec::new();
-        let mut trainer = FrlTrainer::new(sink, phy);
+        let mut trainer = trainer(sink, phy);
         let _ = trainer.train_with_events(&[RATE], &TrainingConfig::default(), &mut |event| {
             events.push(event)
         });
@@ -2207,7 +2227,7 @@ fn lts_l_after_an_error_is_recorded() {
 /// Runs `sink` with a log of the sink's and the PHY's calls in the order they happened.
 fn logged(sink: SimSink, rates: &[HdmiForumFrl]) -> (TrainingOutcome, Vec<Call>) {
     let log = Log::default();
-    let mut trainer = FrlTrainer::new(sink.log_to(&log), SimPhy::new().log_to(&log));
+    let mut trainer = trainer(sink.log_to(&log), SimPhy::new().log_to(&log));
     let outcome = trainer
         .train(rates, &TrainingConfig::default())
         .unwrap()
@@ -2340,7 +2360,7 @@ fn lts_4_stops_the_patterns_then_configures_the_next_rate_as_lts_2_does() {
 #[test]
 fn flt_no_timeout_holds_across_a_rate_drop() {
     let config = TrainingConfig {
-        ltp_polls: 2,
+        ltp_timeout: reads(2),
         ..TrainingConfig::default()
     };
     // The round at the lower rate comes after 5 polls: past ltp_polls, within the cap.
@@ -2357,7 +2377,7 @@ fn flt_no_timeout_holds_across_a_rate_drop() {
 #[test]
 fn flt_no_timeout_holds_across_a_retrain() {
     let config = TrainingConfig {
-        ltp_polls: 2,
+        ltp_timeout: reads(2),
         ..TrainingConfig::default()
     };
     let sink = SimSink::new()
@@ -2463,11 +2483,11 @@ fn run_with_rates(
     phy: SimPhy,
     rates: &[HdmiForumFrl],
 ) -> (Result<TrainingOutcome, Error>, SimSink, SimPhy) {
-    let mut trainer = FrlTrainer::new(sink, phy);
+    let mut trainer = trainer(sink, phy);
     let result = trainer
         .train(rates, &TrainingConfig::default())
         .map(|trained| trained.outcome);
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     (result, sink, phy)
 }
 
@@ -2534,7 +2554,7 @@ mod traced {
         rates: &[HdmiForumFrl],
         config: &TrainingConfig,
     ) -> (TrainingOutcome, TrainingTrace) {
-        let (result, trace) = FrlTrainer::new(sink, SimPhy::new()).train_traced(rates, config);
+        let (result, trace) = trainer(sink, SimPhy::new()).train_traced(rates, config);
         (result.unwrap().outcome, trace)
     }
 
@@ -2621,10 +2641,10 @@ mod traced {
 
     #[test]
     fn a_timeout_after_flt_no_timeout_clears_records_the_polls_made() {
-        // The flag holds LTS:3 past its normal limit of 2; when the tester clears it at
-        // the seventh poll, the state ends at once.
+        // The flag holds LTS:3 past its normal limit of 2 reads; when the tester clears it
+        // at the seventh, that limit has long passed, so one more read ends the state.
         let config = TrainingConfig {
-            ltp_polls: 2,
+            ltp_timeout: reads(2),
             ..TrainingConfig::default()
         };
         let sink = SimSink::new()
@@ -2638,32 +2658,43 @@ mod traced {
                 reason: FallbackReason::TrainingTimeout
             }
         );
-        assert!(
-            trace
-                .events
-                .contains(&TrainingEvent::TrainingTimeout { polls: 7 })
-        );
+        assert!(trace.events.contains(&TrainingEvent::TrainingTimeout {
+            polls: 8,
+            clock_stalled: false
+        }));
     }
 
     #[test]
     fn timeouts_record_the_limit_and_end_in_tmds() {
         let config = TrainingConfig {
-            flt_ready_polls: 4,
-            ltp_polls: 5,
-            frl_start_polls: 6,
+            flt_ready_timeout: Some(reads(4)),
+            ltp_timeout: reads(5),
+            frl_start: FrlStartWait::Fail(reads(6)),
             ..TrainingConfig::default()
         };
         let cases = [
-            (SimSink::new(), TrainingEvent::FltReadyTimeout { polls: 4 }),
+            (
+                SimSink::new(),
+                TrainingEvent::FltReadyTimeout {
+                    polls: 4,
+                    clock_stalled: false,
+                },
+            ),
             (
                 SimSink::new().flt_ready_after(0),
-                TrainingEvent::TrainingTimeout { polls: 5 },
+                TrainingEvent::TrainingTimeout {
+                    polls: 5,
+                    clock_stalled: false,
+                },
             ),
             (
                 SimSink::new()
                     .flt_ready_after(0)
                     .round(0, all(LtpReq::None)),
-                TrainingEvent::FrlStartTimeout { polls: 6 },
+                TrainingEvent::FrlStartTimeout {
+                    polls: 6,
+                    clock_stalled: false,
+                },
             ),
         ];
         for (sink, timeout) in cases {
@@ -2820,7 +2851,7 @@ mod traced {
     #[test]
     fn the_no_timeout_cap_is_recorded_instead_of_a_timeout() {
         let config = TrainingConfig {
-            no_timeout_poll_cap: 3,
+            no_timeout_cap: reads(3),
             ..TrainingConfig::default()
         };
         let sink = SimSink::new()
@@ -2831,7 +2862,10 @@ mod traced {
         assert_eq!(outcome, TrainingOutcome::NoTimeoutHold { rate: RATE });
         assert_eq!(
             trace.events.last(),
-            Some(&TrainingEvent::NoTimeoutCapReached { polls: 3 })
+            Some(&TrainingEvent::NoTimeoutCapReached {
+                polls: 3,
+                clock_stalled: false
+            })
         );
         assert!(!trace.events.contains(&TrainingEvent::ExitedToTmds));
     }
@@ -2870,11 +2904,8 @@ mod traced {
         let config = TrainingConfig::default();
         let (_, trace) = trace(sink(), &rates, &config);
         let mut events = Vec::new();
-        let _ = FrlTrainer::new(sink(), SimPhy::new()).train_with_events(
-            &rates,
-            &config,
-            &mut |event| events.push(event),
-        );
+        let _ = trainer(sink(), SimPhy::new())
+            .train_with_events(&rates, &config, &mut |event| events.push(event));
         assert_eq!(events, trace.events);
     }
 
@@ -2887,7 +2918,7 @@ mod traced {
                 .round(0, all(LtpReq::None))
                 .frl_start_after(0)
         };
-        let mut trainer = FrlTrainer::new(sink(), SimPhy::new());
+        let mut trainer = trainer(sink(), SimPhy::new());
         let (outcome, trace) = trainer.train_at_rate_traced(RATE, &TrainingConfig::default());
         let (untraced, _, _) = run(sink(), &[RATE], &TrainingConfig::default());
         assert_eq!(outcome.map(|trained| trained.outcome), Ok(untraced));
@@ -2896,8 +2927,8 @@ mod traced {
 
     #[test]
     fn an_empty_rate_list_has_no_events() {
-        let (result, trace) = FrlTrainer::new(SimSink::new(), SimPhy::new())
-            .train_traced(&[], &TrainingConfig::default());
+        let (result, trace) =
+            trainer(SimSink::new(), SimPhy::new()).train_traced(&[], &TrainingConfig::default());
         assert_eq!(result, Err(TrainingError::NoRates));
         assert!(trace.events.is_empty());
         assert!(trace.rates.is_empty());
@@ -2905,8 +2936,7 @@ mod traced {
 
     #[test]
     fn traced_errors_are_returned_with_the_trace() {
-        let mut trainer =
-            FrlTrainer::new(SimSink::new().fail(SinkOp::ReadUpdateFlags), SimPhy::new());
+        let mut trainer = trainer(SimSink::new().fail(SinkOp::ReadUpdateFlags), SimPhy::new());
         let (result, trace) = trainer.train_traced(&[RATE], &TrainingConfig::default());
         let exit = TmdsExit::Failed(exit_error(true, false));
         assert_eq!(result, Err(TrainingError::Scdc { error: (), exit }));
@@ -2927,7 +2957,7 @@ mod traced {
             .fail_call(SinkOp::ReadLtpRequests, 1)
             .round(0, all(LtpReq::Lfsr0));
         let (result, trace) =
-            FrlTrainer::new(sink, SimPhy::new()).train_traced(&[RATE], &TrainingConfig::default());
+            trainer(sink, SimPhy::new()).train_traced(&[RATE], &TrainingConfig::default());
         let exit = TmdsExit::Exited;
         assert_eq!(result, Err(TrainingError::Scdc { error: (), exit }));
         assert_eq!(
@@ -2968,15 +2998,20 @@ fn the_training_future_stays_within_its_size_budget() {
     // Raised by 8 for the `FLT_no_timeout` tracking that holds the link after an error
     // under test, and by 16 for the tester's TxFFE restrictions (held for the attempt and
     // re-sent to the PHY when a `Source_Test_Update` changes them in LTS:3), and by 24 for
-    // handling `Source_Test_Update` in LTS:P as well (and in LTS:3 without `FLT_update`).
+    // handling `Source_Test_Update` in LTS:P as well (and in LTS:3 without `FLT_update`),
+    // and by 16 (`alloc`) or 24 for the timed wait each state holds across its reads.
     #[cfg(feature = "alloc")]
-    const BUDGET: usize = 432;
+    const BUDGET: usize = 448;
     #[cfg(not(feature = "alloc"))]
-    const BUDGET: usize = 456;
+    const BUDGET: usize = 480;
     let (mut scdc, mut phy) = (SimSink::new(), SimPhy::new());
+    let clock = SimClock::new();
+    let mut delay = clock.clone();
     let mut io = SyncIo {
         scdc: &mut scdc,
         phy: &mut phy,
+        clock: &clock,
+        delay: &mut delay,
     };
     let config = TrainingConfig::default();
     let mut record = |_| {};
@@ -3074,6 +3109,13 @@ impl TrainingIo for ReadyIo {
     async fn adjust_equalization(&mut self, _params: EqParams) -> Result<(), ()> {
         Ok(())
     }
+
+    // Nothing here waits long enough for a limit to matter.
+    fn now(&self) -> Timestamp {
+        Timestamp::default()
+    }
+
+    async fn delay(&mut self, _duration: Duration) {}
 }
 
 /// Passes `future` through, requiring it to be `Send`: a future that compiles here can be
@@ -3104,4 +3146,214 @@ fn the_training_futures_are_send_over_send_io() {
     ));
     let exit = block_on(spawnable(crate::lts::exit_to_tmds(&mut io, &mut record)));
     assert_eq!(exit, Ok(()));
+}
+
+// --- Timed waits
+
+/// Trains over `sink` on `clock`, keeping the events.
+fn train_on(
+    sink: SimSink,
+    clock: SimClock,
+    config: &TrainingConfig,
+) -> (Trained, Vec<TrainingEvent>, SimSink, SimPhy) {
+    let mut trainer = FrlTrainer::new(sink, SimPhy::new(), clock.clone(), clock);
+    let mut events = Vec::new();
+    let trained = trainer
+        .train_with_events(&[RATE], config, &mut |event| events.push(event))
+        .unwrap();
+    let (sink, phy, ..) = trainer.into_parts();
+    (trained, events, sink, phy)
+}
+
+fn flt_ready_polls(events: &[TrainingEvent]) -> Option<(u32, bool)> {
+    events.iter().find_map(|event| match *event {
+        TrainingEvent::FltReadyTimeout {
+            polls,
+            clock_stalled,
+        } => Some((polls, clock_stalled)),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_wait_reads_at_once_then_every_interval_and_last_at_its_limit() {
+    let clock = SimClock::new();
+    let config = TrainingConfig {
+        flt_ready_timeout: Some(Duration::from_millis(5)),
+        ..TrainingConfig::default()
+    };
+    let (_, events, ..) = train_on(SimSink::new(), clock.clone(), &config);
+    // Reads at 0, 2, 4 and 5 ms: the last delay is only the time left.
+    let ms = Duration::from_millis;
+    assert_eq!(clock.delays(), [ms(2), ms(2), ms(1)]);
+    assert_eq!(flt_ready_polls(&events), Some((4, false)));
+}
+
+#[test]
+fn a_zero_limit_reads_once() {
+    let clock = SimClock::new();
+    let config = TrainingConfig {
+        flt_ready_timeout: Some(Duration::ZERO),
+        ..TrainingConfig::default()
+    };
+    let (_, events, ..) = train_on(SimSink::new(), clock.clone(), &config);
+    assert_eq!(clock.delays(), []);
+    assert_eq!(flt_ready_polls(&events), Some((1, false)));
+}
+
+#[test]
+fn a_clock_that_stands_still_ends_a_limited_wait() {
+    let max = crate::lts::MAX_READS_WITHOUT_PROGRESS;
+    for poll_interval in [Duration::from_millis(2), Duration::ZERO] {
+        let config = TrainingConfig {
+            flt_ready_timeout: Some(Duration::MAX),
+            poll_interval,
+            ..TrainingConfig::default()
+        };
+        let (trained, events, ..) = train_on(SimSink::new(), SimClock::frozen(), &config);
+        assert_eq!(trained.outcome, fallback(FallbackReason::FltReadyTimeout));
+        assert_eq!(flt_ready_polls(&events), Some((max, true)));
+    }
+}
+
+#[test]
+fn an_unlimited_wait_outlasts_the_stuck_clock_guard() {
+    let polls = crate::lts::MAX_READS_WITHOUT_PROGRESS + 10;
+    let config = TrainingConfig {
+        flt_ready_timeout: None,
+        ..TrainingConfig::default()
+    };
+    let sink = SimSink::new()
+        .flt_ready_after(polls)
+        .round(0, all(LtpReq::None))
+        .frl_start_after(0);
+    let (trained, ..) = train_on(sink, SimClock::frozen(), &config);
+    assert_eq!(
+        trained.outcome,
+        TrainingOutcome::Success {
+            achieved_rate: RATE
+        }
+    );
+}
+
+#[test]
+fn flt_no_timeout_caps_an_unlimited_wait() {
+    let config = TrainingConfig {
+        flt_ready_timeout: None,
+        no_timeout_cap: reads(5),
+        ..TrainingConfig::default()
+    };
+    let sink = SimSink::new().source_test(NO_TIMEOUT);
+    let (trained, ..) = train_on(sink, SimClock::new(), &config);
+    assert_eq!(
+        trained.outcome,
+        TrainingOutcome::NoTimeoutHold { rate: RATE }
+    );
+}
+
+#[test]
+fn proceed_succeeds_without_frl_start_and_warns() {
+    let config = TrainingConfig {
+        frl_start: FrlStartWait::Proceed(reads(3)),
+        ..TrainingConfig::default()
+    };
+    let sink = SimSink::new()
+        .flt_ready_after(0)
+        .round(0, all(LtpReq::None));
+    let (trained, events, sink, phy) = train_on(sink, SimClock::new(), &config);
+    assert_eq!(
+        trained.outcome,
+        TrainingOutcome::Success {
+            achieved_rate: RATE
+        }
+    );
+    assert_eq!(trained.warnings(), [TrainingWarning::FrlStartNotSeen]);
+    assert_eq!(
+        events.last(),
+        Some(&TrainingEvent::FrlStartNotSeen {
+            polls: 3,
+            clock_stalled: false
+        })
+    );
+    // No LTS:L: the link stays in FRL.
+    assert_eq!(frl_configs(&sink), [RATE]);
+    assert_eq!(phy_rates(&phy), [RATE]);
+}
+
+#[test]
+fn proceed_still_holds_under_flt_no_timeout() {
+    let config = TrainingConfig {
+        frl_start: FrlStartWait::Proceed(reads(3)),
+        no_timeout_cap: reads(5),
+        ..TrainingConfig::default()
+    };
+    let sink = SimSink::new()
+        .source_test(NO_TIMEOUT)
+        .flt_ready_after(0)
+        .round(0, all(LtpReq::None));
+    let (trained, ..) = train_on(sink, SimClock::new(), &config);
+    assert_eq!(
+        trained.outcome,
+        TrainingOutcome::NoTimeoutHold { rate: RATE }
+    );
+    assert_eq!(trained.warnings(), []);
+}
+
+#[test]
+fn an_unlimited_frl_start_wait_waits_past_the_default() {
+    let config = TrainingConfig {
+        frl_start: FrlStartWait::Unlimited,
+        ..TrainingConfig::default()
+    };
+    let sink = SimSink::new()
+        .flt_ready_after(0)
+        .round(0, all(LtpReq::None))
+        .frl_start_after(500);
+    let clock = SimClock::new();
+    let (trained, ..) = train_on(sink, clock.clone(), &config);
+    assert_eq!(
+        trained.outcome,
+        TrainingOutcome::Success {
+            achieved_rate: RATE
+        }
+    );
+    assert!(clock.elapsed() >= Duration::from_secs(1));
+}
+
+/// A sink that asks for a TxFFE raise after 4 reads of `Update_0`, then passes after 4
+/// more, under a limit of 6 reads: it passes only if the raise restarts the time.
+fn late_ffe_sink() -> SimSink {
+    SimSink::new()
+        .flt_ready_after(0)
+        .round(4, all(LtpReq::FfeChange))
+        .round(4, all(LtpReq::None))
+        .frl_start_after(0)
+}
+
+#[test]
+fn a_txffe_raise_does_not_restart_lts_3_by_default() {
+    let config = TrainingConfig {
+        ltp_timeout: reads(6),
+        ..TrainingConfig::default()
+    };
+    let (trained, _, sink, _) = train_on(late_ffe_sink(), SimClock::new(), &config);
+    assert_eq!(trained.outcome, fallback(FallbackReason::TrainingTimeout));
+    assert_eq!(frl_configs(&sink), [RATE, HdmiForumFrl::NotSupported]);
+}
+
+#[test]
+fn a_txffe_raise_restarts_lts_3_and_rewrites_config_1_when_set() {
+    let config = TrainingConfig {
+        ltp_timeout: reads(6),
+        on_ffe_change: OnFfeChange::Restart,
+        ..TrainingConfig::default()
+    };
+    let (trained, _, sink, _) = train_on(late_ffe_sink(), SimClock::new(), &config);
+    assert_eq!(
+        trained.outcome,
+        TrainingOutcome::Success {
+            achieved_rate: RATE
+        }
+    );
+    assert_eq!(frl_configs(&sink), [RATE, RATE]);
 }

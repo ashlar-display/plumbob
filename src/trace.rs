@@ -9,11 +9,11 @@ use alloc::vec::Vec;
 
 /// A single event in a training attempt, in order from LTS:2 to the terminal state.
 ///
-/// Poll counts include the poll that saw the event (`after_polls`), or count the polls
-/// made when a limit ran out (`polls`), so they can be read against the limits in the
-/// trace's `TrainingConfig`. A `polls` is the limit, except in LTS:3 when `FLT_no_timeout`
-/// changes after the new limit has already passed: the state then ends at once, and
-/// `polls` says how many were made.
+/// Poll counts are the reads made in the wait so far: including the one that saw the event
+/// (`after_polls`), or all those made when its time ran out (`polls`). `clock_stalled` is
+/// set when a wait ended because the clock stopped advancing
+/// ([`MAX_READS_WITHOUT_PROGRESS`](crate::lts::MAX_READS_WITHOUT_PROGRESS)), not because
+/// its time passed.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrainingEvent {
@@ -32,10 +32,13 @@ pub enum TrainingEvent {
     /// LTS:2: `FLT_ready` did not assert.
     #[non_exhaustive]
     FltReadyTimeout {
-        /// Polls made: the limit.
+        /// Polls made.
         polls: u32,
+        /// Whether the clock stopped advancing.
+        clock_stalled: bool,
     },
-    /// LTS:2 or LTS:4: `Config_1` written with this rate.
+    /// `Config_1` written with this rate: in LTS:2, in LTS:4, and in LTS:3 on a TxFFE raise
+    /// under [`OnFfeChange::Restart`](crate::OnFfeChange::Restart).
     #[non_exhaustive]
     RateConfigured {
         /// The FRL rate.
@@ -88,12 +91,13 @@ pub enum TrainingEvent {
     },
     /// LTS:4: the sink requested a lower rate than the last one in the list.
     RatesExhausted,
-    /// LTS:3: training did not pass within the poll limit.
+    /// LTS:3: training did not pass in time.
     #[non_exhaustive]
     TrainingTimeout {
-        /// Polls made in this pass through LTS:3: the limit, or more if the tester cleared
-        /// `FLT_no_timeout` after the normal limit had passed.
+        /// Polls made in this pass through LTS:3.
         polls: u32,
+        /// Whether the clock stopped advancing.
+        clock_stalled: bool,
     },
     /// LTS:P: the sink set `FRL_start` and `FLT_update` together. The retrain wins:
     /// `FRL_start` is cleared, and `RetrainRequested` (or `RetrainsExhausted`) follows.
@@ -115,18 +119,31 @@ pub enum TrainingEvent {
     /// LTS:P: `FRL_start` did not assert.
     #[non_exhaustive]
     FrlStartTimeout {
-        /// Polls made: the limit.
+        /// Polls made.
         polls: u32,
+        /// Whether the clock stopped advancing.
+        clock_stalled: bool,
+    },
+    /// LTS:P: `FRL_start` did not assert and, under
+    /// [`FrlStartWait::Proceed`](crate::FrlStartWait::Proceed), training succeeded without
+    /// it.
+    #[non_exhaustive]
+    FrlStartNotSeen {
+        /// Polls made.
+        polls: u32,
+        /// Whether the clock stopped advancing.
+        clock_stalled: bool,
     },
     /// LTS:2, LTS:3 or LTS:P: the sink sets `FLT_no_timeout` and the
-    /// [`no_timeout_poll_cap`](crate::TrainingConfig::no_timeout_poll_cap) ran out. The
+    /// [`no_timeout_cap`](crate::TrainingConfig::no_timeout_cap) ran out. The
     /// attempt ends with `NoTimeoutHold`, leaving the link as it is. The state is the one
     /// the events before it lead into.
     #[non_exhaustive]
     NoTimeoutCapReached {
-        /// Polls made in the state: the cap, or more if the sink set `FLT_no_timeout` in
-        /// LTS:3 after a cap lower than the polls already made.
+        /// Polls made in the state.
         polls: u32,
+        /// Whether the clock stopped advancing.
+        clock_stalled: bool,
     },
     /// LTS:L: FRL was turned off at both ends; the sink is back in TMDS.
     ExitedToTmds,

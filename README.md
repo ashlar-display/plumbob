@@ -74,11 +74,14 @@ down through the list when the sink asks for a lower rate:
 # impl<E> From<Infallible> for Error<E> {
 #     fn from(e: Infallible) -> Self { match e {} }
 # }
-# fn example<S, P>(scdc: S, phy: P) -> Result<(), Error<S::Error>>
+# fn example<S, P>(
+#     scdc: S, phy: P, clock: impl plumbob::Clock, delay: impl plumbob::Delay,
+# ) -> Result<(), Error<S::Error>>
 # where S: plumbob::ScdcClient, P: plumbob::FrlPhy<Error = Infallible> {
 use plumbob::{FrlOutput, FrlTrainer, HdmiForumFrl, FrlPhy, TrainingConfig, TrainingOutcome};
 
-let mut trainer = FrlTrainer::new(scdc, phy);
+// `clock` and `delay` are the platform's: hdmi-hal's `Clock` and `Delay`.
+let mut trainer = FrlTrainer::new(scdc, phy, clock, delay);
 let config = TrainingConfig::default();
 
 let rates = [
@@ -211,7 +214,7 @@ The trace records the rates, the `TrainingConfig` in force, and an ordered
 ```rust
 # #[cfg(feature = "alloc")]
 # fn example<S: plumbob::ScdcClient, P: plumbob::FrlPhy>(
-#     trainer: &mut plumbob::FrlTrainer<S, P>,
+#     trainer: &mut plumbob::FrlTrainer<S, P, impl plumbob::Clock, impl plumbob::Delay>,
 #     rates: [plumbob::HdmiForumFrl; 3],
 #     config: plumbob::TrainingConfig,
 # ) where S::Error: core::fmt::Debug, P::Error: core::fmt::Debug {
@@ -230,7 +233,7 @@ callback; the caller decides what to keep:
 ```rust
 # use plumbob::TrainingEvent;
 # fn example<S: plumbob::ScdcClient, P: plumbob::FrlPhy>(
-#     trainer: &mut plumbob::FrlTrainer<S, P>,
+#     trainer: &mut plumbob::FrlTrainer<S, P, impl plumbob::Clock, impl plumbob::Delay>,
 #     rates: [plumbob::HdmiForumFrl; 3],
 #     config: plumbob::TrainingConfig,
 # ) -> Result<(), plumbob::TrainingError<S::Error, P::Error>> {

@@ -9,8 +9,8 @@ use crate::training::TrainingOutcome;
 /// The most warnings a [`Trained`] holds without the `alloc` feature.
 ///
 /// Repeats of a warning are merged (see [`TrainingWarning`]), so an attempt produces at
-/// most five, and none are dropped.
-pub const MAX_WARNINGS: usize = 5;
+/// most six, and none are dropped.
+pub const MAX_WARNINGS: usize = 6;
 
 /// A non-fatal anomaly seen during a training attempt.
 ///
@@ -35,6 +35,9 @@ pub enum TrainingWarning {
         /// request there is not acted on whatever its value.
         in_use: bool,
     },
+    /// The sink did not set `FRL_start`, and the attempt succeeded without it, under
+    /// [`FrlStartWait::Proceed`](crate::FrlStartWait::Proceed).
+    FrlStartNotSeen,
 }
 
 /// The outcome of a training attempt, with the warnings it produced.
@@ -61,7 +64,8 @@ pub struct Trained {
     len: usize,
 }
 
-/// Fills the inline slots not in use. A real warning has a count of at least 1.
+/// Fills the inline slots not in use. A real undefined-request warning has a count of at
+/// least 1.
 #[cfg(not(feature = "alloc"))]
 const UNUSED: TrainingWarning = TrainingWarning::UndefinedLtpRequest {
     lane: 0,
@@ -118,6 +122,10 @@ impl Trained {
     /// Adds the warning `event` gives rise to, if any, merging it with an earlier one of
     /// the same kind.
     pub(crate) fn observe(&mut self, event: &TrainingEvent) {
+        if let TrainingEvent::FrlStartNotSeen { .. } = event {
+            // At most once: it ends the attempt.
+            self.push(TrainingWarning::FrlStartNotSeen);
+        }
         if let TrainingEvent::UndefinedLtpRequest {
             lane,
             value,
@@ -191,7 +199,10 @@ mod tests {
             reason: FallbackReason::TrainingTimeout,
         });
         trained.observe(&undefined(0, 0x9, true));
-        let TrainingWarning::UndefinedLtpRequest { count, .. } = &mut trained.warnings_mut()[0];
+        let TrainingWarning::UndefinedLtpRequest { count, .. } = &mut trained.warnings_mut()[0]
+        else {
+            panic!("an undefined request warning");
+        };
         *count = u32::MAX;
         trained.observe(&undefined(0, 0x9, true));
         assert!(matches!(
@@ -246,7 +257,8 @@ mod tests {
 
     #[test]
     fn every_distinct_warning_fits() {
-        // Lanes 0–2 are always in use; lane 3 can be either: five warnings at most.
+        // Lanes 0–2 are always in use; lane 3 can be either: five undefined-request
+        // warnings at most, and `FrlStartNotSeen`.
         let mut trained = Trained::new(TrainingOutcome::FallbackRequired {
             reason: FallbackReason::TrainingTimeout,
         });
@@ -255,8 +267,12 @@ mod tests {
                 trained.observe(&undefined(lane, 0x9, in_use));
             }
         }
-        assert_eq!(trained.iter_warnings().count(), 5);
-        const { assert!(5 <= MAX_WARNINGS) };
+        trained.observe(&TrainingEvent::FrlStartNotSeen {
+            polls: 1,
+            clock_stalled: false,
+        });
+        assert_eq!(trained.iter_warnings().count(), 6);
+        const { assert!(6 <= MAX_WARNINGS) };
     }
 
     fn timed_out() -> Trained {

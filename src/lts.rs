@@ -9,25 +9,35 @@
 //! completes immediately, so `run` never waits. `plumbob-async` drives the same `run` over
 //! async I/O. Most users want `FrlTrainer`; this module is for writing such a driver.
 
+use core::time::Duration;
+
 use display_types::cea861::hdmi_forum::HdmiForumFrl;
 use hdmi_hal::phy::{
     EqParams, FrlOutput, LaneEqParams, LanePatterns, LtpPattern, TxFfeLevel, TxFfeRestrictions,
 };
+use hdmi_hal::time::Timestamp;
 
 use crate::trace::TrainingEvent;
 use crate::training::{
-    ExitError, FallbackReason, TmdsExit, TrainingConfig, TrainingError, TrainingOutcome,
+    ExitError, FallbackReason, FrlStartWait, OnFfeChange, TmdsExit, TrainingConfig, TrainingError,
+    TrainingOutcome,
 };
 use crate::types::{
     ClearableUpdateFlags, FfeLevels, FrlConfig, LtpReq, LtpRequests, SourceTestConfig, UpdateFlags,
 };
 use crate::warning::Trained;
 
-/// The SCDC and PHY operations the link training state machine performs.
+/// The most reads in a row a limited wait makes without the clock advancing before it
+/// gives up, so a stopped clock cannot hang training.
+pub const MAX_READS_WITHOUT_PROGRESS: u32 = 1000;
+
+/// The SCDC and PHY operations the link training state machine performs, with the clock and
+/// delay its waits run on.
 ///
-/// The SCDC methods correspond to [`ScdcClient`](crate::ScdcClient)'s and the PHY methods
-/// to `FrlPhy`'s; see those
-/// traits for what each one does and what implementations must guarantee.
+/// The SCDC methods correspond to [`ScdcClient`](crate::ScdcClient)'s, the PHY methods
+/// to `FrlPhy`'s, and [`now`](Self::now) and [`delay`](Self::delay) to hdmi-hal's `Clock`
+/// and `Delay`; see those traits for what each one does and what implementations must
+/// guarantee.
 // `async fn` in a public trait does not promise `Send` futures, as in `hdmi-hal-async`'s
 // plain traits. `run`'s future is `Send` whenever the implementation's futures and errors
 // are (tested in `training::tests`); code generic over the I/O gets `Send` futures from the
@@ -65,6 +75,10 @@ pub trait TrainingIo {
     async fn set_frl_output(&mut self, output: FrlOutput) -> Result<(), Self::PhyError>;
     /// Apply per-lane equalization (TxFFE levels).
     async fn adjust_equalization(&mut self, params: EqParams) -> Result<(), Self::PhyError>;
+    /// The current time, from the platform's clock (`Clock::now`).
+    fn now(&self) -> Timestamp;
+    /// Waits at least `duration` (`Delay::delay`).
+    async fn delay(&mut self, duration: Duration);
 }
 
 /// Runs one training attempt over `rates`, in order, through `io`.
@@ -299,7 +313,7 @@ enum State {
     Success,
     /// The attempt ends without a link.
     Fallback(FallbackReason),
-    /// The `FLT_no_timeout` poll cap ran out: the link is left as it is.
+    /// The `FLT_no_timeout` cap ran out: the link is left as it is.
     Hold,
 }
 
@@ -332,33 +346,92 @@ impl Attempt {
         params
     }
 
-    /// The poll limit for LTS:2, LTS:3 and LTS:P: `normal`, or the cap while the sink
-    /// sets `FLT_no_timeout`.
-    fn limit(&self, config: &TrainingConfig, normal: u32) -> u32 {
+    /// The time limit of an LTS:2, LTS:3 or LTS:P wait: `normal` (`None`: unlimited), or
+    /// the cap while the sink sets `FLT_no_timeout`.
+    fn limit(&self, config: &TrainingConfig, normal: Option<Duration>) -> Option<Duration> {
         if self.no_timeout {
-            config.no_timeout_poll_cap
+            Some(config.no_timeout_cap)
         } else {
             normal
         }
     }
 
-    /// A state's poll limit ran out after `polls` polls. Normally the attempt falls back
-    /// for `reason`, recording `timeout`. Under `FLT_no_timeout` the cap ran out instead:
-    /// the test equipment is in control, so the attempt holds the link as it is rather
-    /// than leaving FRL on its own timer, as the Xilinx and AMD drivers do.
+    /// A state's time ran out after `polls` reads. Normally the attempt falls back for
+    /// `reason`, recording `timeout`. Under `FLT_no_timeout` the cap ran out instead: the
+    /// test equipment is in control, so the attempt holds the link as it is rather than
+    /// leaving FRL on its own timer, as the Xilinx and AMD drivers do.
     fn timed_out<F: FnMut(TrainingEvent)>(
         &self,
         polls: u32,
+        clock_stalled: bool,
         timeout: TrainingEvent,
         reason: FallbackReason,
         record: &mut F,
     ) -> State {
         if self.no_timeout {
-            record(TrainingEvent::NoTimeoutCapReached { polls });
+            record(TrainingEvent::NoTimeoutCapReached {
+                polls,
+                clock_stalled,
+            });
             State::Hold
         } else {
             record(timeout);
             State::Fallback(reason)
+        }
+    }
+}
+
+/// One wait of LTS:2, LTS:3 or LTS:P.
+struct Wait {
+    start: Timestamp,
+    /// The latest time seen, and the reads in a row that have not seen a later one.
+    latest: Timestamp,
+    stalled_reads: u32,
+}
+
+/// What a [`Wait`] says about the read about to be made.
+#[derive(Clone, Copy)]
+struct Sample {
+    /// No read follows this one, unless the limit grows.
+    last: bool,
+    /// It is the last because the clock stood still, not because the limit passed.
+    clock_stalled: bool,
+}
+
+impl Wait {
+    fn new(now: Timestamp) -> Self {
+        Self {
+            start: now,
+            latest: now,
+            stalled_reads: 0,
+        }
+    }
+
+    /// Called before each read. Sampling the time here, not after the read, means one read
+    /// is always made at or after the limit, however long the caller was preempted.
+    fn sample(&mut self, now: Timestamp, limit: Option<Duration>) -> Sample {
+        if now > self.latest {
+            self.latest = now;
+            self.stalled_reads = 0;
+        } else {
+            self.stalled_reads = self.stalled_reads.saturating_add(1);
+        }
+        let expired = limit.is_some_and(|limit| now.saturating_duration_since(self.start) >= limit);
+        let clock_stalled =
+            !expired && limit.is_some() && self.stalled_reads >= MAX_READS_WITHOUT_PROGRESS;
+        Sample {
+            last: expired || clock_stalled,
+            clock_stalled,
+        }
+    }
+
+    /// The delay before the next read: the interval, or the time left if that is shorter.
+    fn pause(&self, now: Timestamp, limit: Option<Duration>, interval: Duration) -> Duration {
+        match limit {
+            Some(limit) => {
+                interval.min(limit.saturating_sub(now.saturating_duration_since(self.start)))
+            }
+            None => interval,
         }
     }
 }
@@ -513,20 +586,32 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         // The PHY gets the restrictions with its first equalization, in `configure_rate`.
         self.read_source_test(attempt, update, record).await?;
 
-        let limit = attempt.limit(config, config.flt_ready_polls);
-        match self.poll_flt_ready(limit).await? {
-            Some(polls) => record(TrainingEvent::FltReady { after_polls: polls }),
-            None => {
+        let limit = attempt.limit(config, config.flt_ready_timeout);
+        let mut wait = Wait::new(self.io.now());
+        let mut polls: u32 = 0;
+        loop {
+            let sample = wait.sample(self.io.now(), limit);
+            let ready = self.io.read_flt_ready().await.map_err(Fault::Scdc)?;
+            polls = polls.saturating_add(1);
+            if ready {
+                record(TrainingEvent::FltReady { after_polls: polls });
+                return Ok(State::ConfigureRate);
+            }
+            if sample.last {
+                let clock_stalled = sample.clock_stalled;
                 return Ok(attempt.timed_out(
-                    limit,
-                    TrainingEvent::FltReadyTimeout { polls: limit },
+                    polls,
+                    clock_stalled,
+                    TrainingEvent::FltReadyTimeout {
+                        polls,
+                        clock_stalled,
+                    },
                     FallbackReason::FltReadyTimeout,
                     record,
                 ));
             }
+            self.pause(&wait, limit, config).await;
         }
-
-        Ok(State::ConfigureRate)
     }
 
     /// The end of LTS:2, and of LTS:4 at the next rate: clear `FLT_update`, bring the PHY
@@ -560,7 +645,7 @@ impl<Io: TrainingIo> Machine<'_, Io> {
     }
 
     /// LTS:3: follow the sink's per-lane requests until it passes the lanes, asks for a
-    /// lower rate, or the poll limit runs out.
+    /// lower rate, or its time runs out.
     async fn train_lanes<F: FnMut(TrainingEvent)>(
         &mut self,
         attempt: &mut Attempt,
@@ -568,21 +653,15 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         record: &mut F,
     ) -> Result<State, Failure<Io>> {
         let max_level = config.ffe_levels.limited_to(attempt.rate).value();
-        let mut polls = 0;
+        let mut wait = Wait::new(self.io.now());
+        let mut polls: u32 = 0;
         loop {
-            let limit = attempt.limit(config, config.ltp_polls);
-            if polls >= limit {
-                // `polls`, not `limit`: the limit is recomputed on every poll, and drops
-                // below the polls already made when the tester clears `FLT_no_timeout`.
-                return Ok(attempt.timed_out(
-                    polls,
-                    TrainingEvent::TrainingTimeout { polls },
-                    FallbackReason::TrainingTimeout,
-                    record,
-                ));
-            }
+            // Recomputed on every read: a tester can set or clear FLT_no_timeout here.
+            let limit = attempt.limit(config, Some(config.ltp_timeout));
+            let sample = wait.sample(self.io.now(), limit);
+            let was_no_timeout = attempt.no_timeout;
             let flags = self.read_update_flags().await?;
-            polls += 1;
+            polls = polls.saturating_add(1);
             // A tester can change the TxFFE restrictions (or FLT_no_timeout) at any point:
             // re-read on every Source_Test_Update, whether or not the sink also posted
             // requests, and re-send the equalization at once if the restrictions changed,
@@ -590,32 +669,57 @@ impl<Io: TrainingIo> Machine<'_, Io> {
             if flags.source_test_update && self.read_source_test(attempt, true, record).await? {
                 self.adjust_equalization(attempt.eq_params()).await?;
             }
-            if !flags.flt_update {
-                continue;
-            }
+            if flags.flt_update {
+                let requests = self.io.read_ltp_requests().await.map_err(Fault::Scdc)?;
+                let passed = attempt.lanes.all(requests, LtpReq::None);
+                if !passed {
+                    record(TrainingEvent::LtpRequested { requests });
+                }
+                attempt.lanes.record_undefined(requests, record);
+                if passed {
+                    record(TrainingEvent::TrainingPassed { after_polls: polls });
+                    return Ok(State::Pass);
+                }
+                if attempt.lanes.all(requests, LtpReq::RateChange) {
+                    return Ok(State::LowerRate);
+                }
 
-            let requests = self.io.read_ltp_requests().await.map_err(Fault::Scdc)?;
-            let passed = attempt.lanes.all(requests, LtpReq::None);
-            if !passed {
-                record(TrainingEvent::LtpRequested { requests });
+                let ffe_changed =
+                    attempt
+                        .lanes
+                        .apply(requests, attempt.no_timeout, max_level, record);
+                self.send_ltp(attempt.lanes.patterns()).await?;
+                if ffe_changed {
+                    self.adjust_equalization(attempt.eq_params()).await?;
+                }
+                let restart = ffe_changed && config.on_ffe_change == OnFfeChange::Restart;
+                if restart {
+                    // After the PHY has the new levels, as the HiSilicon SDK orders it.
+                    self.write_rate(attempt.rate, config, record).await?;
+                }
+                self.clear(FLT_UPDATE).await?;
+                if restart {
+                    wait = Wait::new(self.io.now());
+                    continue;
+                }
             }
-            attempt.lanes.record_undefined(requests, record);
-            if passed {
-                record(TrainingEvent::TrainingPassed { after_polls: polls });
-                return Ok(State::Pass);
+            // A cap that has just come into force gets another read.
+            let extended = attempt.no_timeout && !was_no_timeout;
+            if sample.last && !extended {
+                let clock_stalled = sample.clock_stalled;
+                return Ok(attempt.timed_out(
+                    polls,
+                    clock_stalled,
+                    TrainingEvent::TrainingTimeout {
+                        polls,
+                        clock_stalled,
+                    },
+                    FallbackReason::TrainingTimeout,
+                    record,
+                ));
             }
-            if attempt.lanes.all(requests, LtpReq::RateChange) {
-                return Ok(State::LowerRate);
-            }
-
-            let ffe_changed = attempt
-                .lanes
-                .apply(requests, attempt.no_timeout, max_level, record);
-            self.send_ltp(attempt.lanes.patterns()).await?;
-            if ffe_changed {
-                self.adjust_equalization(attempt.eq_params()).await?;
-            }
-            self.clear(FLT_UPDATE).await?;
+            let limit = attempt.limit(config, Some(config.ltp_timeout));
+            self.pause(&wait, limit, config).await;
         }
     }
 
@@ -635,9 +739,14 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         self.set_frl_output(FrlOutput::GapOnly).await?;
         self.clear(FLT_UPDATE).await?;
 
-        let limit = attempt.limit(config, config.frl_start_polls);
-        for polls in 1..=limit {
+        let mut wait = Wait::new(self.io.now());
+        let mut polls: u32 = 0;
+        loop {
+            let limit = attempt.limit(config, config.frl_start.limit());
+            let sample = wait.sample(self.io.now(), limit);
+            let was_no_timeout = attempt.no_timeout;
             let flags = self.read_update_flags().await?;
+            polls = polls.saturating_add(1);
             // As in LTS:3, and before FRL_start can end training: the PHY must not start
             // video on restrictions the tester has replaced.
             if flags.source_test_update && self.read_source_test(attempt, true, record).await? {
@@ -667,13 +776,30 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                 record(TrainingEvent::FrlStart { after_polls: polls });
                 return Ok(State::Success);
             }
+            let extended = attempt.no_timeout && !was_no_timeout;
+            if sample.last && !extended {
+                let clock_stalled = sample.clock_stalled;
+                if !attempt.no_timeout && matches!(config.frl_start, FrlStartWait::Proceed(_)) {
+                    record(TrainingEvent::FrlStartNotSeen {
+                        polls,
+                        clock_stalled,
+                    });
+                    return Ok(State::Success);
+                }
+                return Ok(attempt.timed_out(
+                    polls,
+                    clock_stalled,
+                    TrainingEvent::FrlStartTimeout {
+                        polls,
+                        clock_stalled,
+                    },
+                    FallbackReason::FrlStartTimeout,
+                    record,
+                ));
+            }
+            let limit = attempt.limit(config, config.frl_start.limit());
+            self.pause(&wait, limit, config).await;
         }
-        Ok(attempt.timed_out(
-            limit,
-            TrainingEvent::FrlStartTimeout { polls: limit },
-            FallbackReason::FrlStartTimeout,
-            record,
-        ))
     }
 
     /// LTS:4: continue training at `rate`, the next one in the list. The sink stays in
@@ -755,15 +881,12 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         Ok(())
     }
 
-    /// Polls `FLT_ready` up to `limit` times. Returns the number of polls it took to
-    /// assert, or `None` if it did not.
-    async fn poll_flt_ready(&mut self, limit: u32) -> Result<Option<u32>, Failure<Io>> {
-        for polls in 1..=limit {
-            if self.io.read_flt_ready().await.map_err(Fault::Scdc)? {
-                return Ok(Some(polls));
-            }
+    /// Waits out the time between two reads of `wait`.
+    async fn pause(&mut self, wait: &Wait, limit: Option<Duration>, config: &TrainingConfig) {
+        let pause = wait.pause(self.io.now(), limit, config.poll_interval);
+        if !pause.is_zero() {
+            self.io.delay(pause).await;
         }
-        Ok(None)
     }
 
     /// Reads `Source_Test_Configuration` into the attempt, and clears `Source_Test_Update`
