@@ -51,8 +51,12 @@ kept apart, and the five distinct warnings an attempt can produce fit without `a
 ### State machine tests (`src/training/tests.rs`)
 
 - The main path LTS:2 → LTS:3 → LTS:P, asserting the complete SCDC and PHY call logs
-- Each poll limit: timing out after exactly N polls, and continuing on the last allowed
-  poll
+- Each time limit, over a simulated clock: timing out on the read made at or after it, and
+  continuing on an earlier one; the clock that stops advancing, the unlimited waits, the
+  three `FrlStartWait`s and `OnFfeChange::Restart`
+- Cancel: seen at entry with no I/O, before each read and before a rate is configured,
+  followed by LTS:L (under `FLT_no_timeout` too) unless turned off, and a failed LTS:L
+  staying an outcome
 - LTS:3's per-lane rules: a pattern per lane, 0x0 keeping a lane's pattern, 0x3 driven
   only under `FLT_no_timeout`, 0xE raising and holding a lane's TxFFE level, a partial
   0xF, lane 3 ignored at the 3-lane rates (a pattern, 0xE or an undefined value on it
@@ -111,11 +115,7 @@ kept apart, and the five distinct warnings an attempt can produce fit without `a
 - TxFFE restrictions: sent with every equalization; kept across a rate drop and a retrain;
   a change in LTS:3 sent at once with the levels held, before the round's requests are
   acted on; an unchanged re-read not sent again
-- The deadline pattern in architecture.md: one failed polled read in LTS:3 stops training,
-  and LTS:L, whose read is not a poll, still turns FRL off at both ends; a client following
-  the rule (no failed read after `write_frl_config(NotSupported)`) lets an attempt whose
-  deadline lands on LTS:L's read end with its own result, and one that does not turns it
-  into `ExitFailed`
+- An error from a polled read ending the attempt with LTS:L
 - Every new test above was checked against a deliberate bug (a reset of the restrictions
   on a rate drop or a retrain, a trip on LTS:2's read, an extra cleared flag, a late
   re-send): each fails its test
@@ -125,14 +125,15 @@ kept apart, and the five distinct warnings an attempt can produce fit without `a
 The `alloc`-gated tests exercise `train_traced` and `train_at_rate_traced` and assert on:
 
 - The two example traces in [`architecture.md`](architecture.md), event for event
-- Each timeout recording its limit and ending with `ExitedToTmds`, `RatesExhausted`, and
+- Each timeout recording its polls and ending with `ExitedToTmds`, `RatesExhausted`, and
   `RetrainsExhausted`
 - `SourceTestConfigRead` and `RetrainRequested` events, and no `FfeRaised` for a level
   already at the maximum
 - `UndefinedLtpRequest` for an undefined value on every lane, with lane 3 at a 3-lane rate
   marked as not in use
-- `TrainingTrace` carrying the rates and the `TrainingConfig`, so poll counts in events
-  are interpretable against the configured limits
+- `TrainingTrace` carrying the rates and the `TrainingConfig`
+- Events stamped from the clock, `Started` to `Ended`, a refused list, what LTS:L did, each
+  failed step, repeated values recorded once, `EventsLeftOut`, and `max_events` not exceeded
 - Traced and untraced runs agreeing on the outcome
 - `train_with_events` delivering exactly the events `train_traced` collects
 - An error returned with its trace: the events up to the error, then LTS:L's event
@@ -144,7 +145,7 @@ synchronously. One more test checks the driver's guard by running `block_on` ove
 future that waits once — impossible over the sync adapter — with the trainer's own output
 type: it panics rather than dropping the attempt.
 
-A size test keeps the training future within a budget (456 bytes without `alloc`, 432
+A size test keeps the training future within a budget (520 bytes without `alloc`, 488
 with it, over the simulator's zero-sized error types), so a change that grows it fails until the budget is raised on purpose. CI runs
 the tests with the `std` feature and again with no features, so both budgets are
 checked.

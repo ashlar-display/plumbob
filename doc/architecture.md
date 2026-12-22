@@ -31,13 +31,15 @@ plumbob covers:
 - the FRL link training state machine: LTS:2 → LTS:3 → LTS:P, with LTS:4 (lower rate)
   on the sink's request and LTS:L (exit to TMDS) on failure, as HDMI 2.1 defines them,
 - `ScdcClient`: the typed SCDC interface trait, defined here and implemented by SCDC crates,
-- `FrlTrainer<C, P>`: the central type, owning an `ScdcClient` and a PHY,
+- `FrlTrainer<C, P, K, D, X>`: the central type, owning an `ScdcClient`, a PHY, a clock, a
+  delay and a cancel flag,
 - `lts`: the state machine as one I/O-free function returning a future (`lts::run`) over
   the `TrainingIo` trait, which `FrlTrainer` drives synchronously and `plumbob-async`
   asynchronously,
 - `TrainingOutcome`: the result of a training attempt (`Success`, `FallbackRequired` with
-  a `FallbackReason`, or `NoTimeoutHold` under compliance test),
-- `TrainingConfig`: per-attempt configuration (maximum FFE level, poll limits),
+  a `FallbackReason`, `NoTimeoutHold` under compliance test, or `Cancelled`),
+- `TrainingConfig`: per-attempt configuration (maximum FFE level, time limits),
+- `TrainingEvent`: what an attempt did, stamped, as it happens or as a trace,
 - `TrainingError`: hard SCDC or PHY failures with what LTS:L did afterwards (`TmdsExit`),
   a fallback whose LTS:L failed (`ExitFailed`), or a rate list the procedure cannot run
   (`InvalidRates`, `NoRates`),
@@ -56,12 +58,10 @@ The following are out of scope:
   decode raw register bytes or know SCDC register addresses.
 - **PHY vendor sequences** — plumbob calls `FrlPhy` methods; the register sequences
   for lane reconfiguration are in platform PHY backends.
-- **Timing** — plumbob is poll-based and has no clock: no sleep, no timers. `FrlTrainer`
+- **Time** — plumbob has no clock of its own. The caller supplies hdmi-hal's `Clock` and
+  `Delay`, and plumbob runs the polling loops and their limits over them. `FrlTrainer`
   blocks until training ends; `plumbob-async` drives the same state machine on the
-  caller's executor. HDMI 2.1's timeouts (100 ms for `FLT_ready`, 200 ms for LTS:3) are
-  expressed as poll limits in `TrainingConfig`; their defaults assume one poll every 2 ms.
-  plumbob runs the polling loop itself, so the interval has to come from the polled
-  `ScdcClient` methods, which wait before they read.
+  caller's executor.
 - **TMDS link setup** — plumbob handles FRL training only. Its part ends at LTS:L, which
   turns FRL off at both ends: the PHY through `set_frl_rate(NotSupported)`, which enters no
   other mode, and the sink through `Config_1` with FRL off, which returns it to TMDS.
@@ -83,7 +83,7 @@ hdmi-hal       ─┴─►  plumbob  ◄─  culvert (implements ScdcClient, fe
 ```
 
 - `hdmi-hal` — `FrlPhy`, `LanePatterns`, `LtpPattern`, `FrlOutput`, `EqParams`,
-  `LaneEqParams`, `TxFfeLevel`
+  `LaneEqParams`, `TxFfeLevel`; `Clock`, `Delay`, `Timestamp`, `Cancel`; `DdcError`
 - `display-types` — `HdmiForumFrl`
 
 plumbob does not depend on `culvert`. The relationship runs the other way: culvert
@@ -101,6 +101,14 @@ the caller and trains at that rate.
 ---
 
 ## Training Procedure (HDMI 2.1 link training states)
+
+The waits of LTS:2, LTS:3 and LTS:P work the same way: read at once; then, until the limit,
+delay the shorter of `TrainingConfig::poll_interval` and the time left, and read again.
+Whether the limit has passed is sampled before each read, so one read is always made at or
+after it, however long the caller was preempted, and it is the last. A limited wait also
+ends after `lts::MAX_READS_WITHOUT_PROGRESS` (1000) reads in a row over which the clock did
+not advance, so a stopped clock cannot hang training; its timeout event says so
+(`clock_stalled`). See also "Stopping early" below.
 
 `train` runs the source side of FRL link training over a caller-supplied list of rates, in
 order, and returns when it reaches a terminal state; `train_at_rate` is the same with a
@@ -124,8 +132,8 @@ The number of active lanes follows from the rate: 3 for `Rate3Gbps3Lanes` and
 ### LTS:2 — Prepare
 
 1. Read `SourceTestConfig`, and clear `UpdateFlags::source_test_update` if it is set.
-   `flt_no_timeout` (compliance testing) replaces the poll limits of LTS:2, LTS:3 and LTS:P
-   with `TrainingConfig::no_timeout_poll_cap` (see below). The TxFFE bits become the
+   `flt_no_timeout` (compliance testing) replaces the time limits of LTS:2, LTS:3 and LTS:P
+   with `TrainingConfig::no_timeout_cap` (see below). The TxFFE bits become the
    `TxFfeRestrictions` sent with every `adjust_equalization` of the attempt. The configuration is read on
    every attempt, not only when the update flag is set: a tester sets `FLT_no_timeout`
    and leaves it, while the flag is cleared by the first attempt that sees it. The Xilinx
@@ -134,7 +142,7 @@ The number of active lanes follows from the rate: 3 for `Rate3Gbps3Lanes` and
    re-reads it on every 5 ms tick: a tester who sets it during that wait is seen from the
    next attempt, or in LTS:3 if `FLT_ready` arrives in time.
 2. Poll `FLT_ready` (`ScdcClient::read_flt_ready`) until the sink asserts it. If it
-   does not within `TrainingConfig::flt_ready_polls`, go to LTS:L and return
+   does not within `TrainingConfig::flt_ready_timeout` (`None`: no limit), go to LTS:L and return
    `FallbackRequired { reason: FltReadyTimeout }` — or, under `FLT_no_timeout`, hold the
    link (see below).
 3. Clear `FLT_update`.
@@ -154,13 +162,14 @@ The number of active lanes follows from the rate: 3 for `Rate3Gbps3Lanes` and
 
 plumbob keeps the current pattern and TxFFE level of every lane, and that state is
 always what the PHY was last told: LTS:2 leaves every lane with no pattern and TxFFE level
-0, LTS:P stops the patterns (keeping the levels), and LTS:4 resets both. Repeat, at most
-`TrainingConfig::ltp_polls` times:
+0, LTS:P stops the patterns (keeping the levels), and LTS:4 resets both. Repeat for at most
+`TrainingConfig::ltp_timeout` from entering LTS:3:
 
 1. Read `UpdateFlags`. If `source_test_update` is set, re-read `SourceTestConfig` and
    clear the flag, whether or not `flt_update` is set; if its TxFFE bits changed, call
    `adjust_equalization` at once with the levels the lanes have and the new restrictions.
-   A change to `flt_no_timeout` takes effect on the next poll's limit.
+   A change to `flt_no_timeout` takes effect on the wait's limit at once, over the same
+   start time.
 2. If `flt_update` is not set, poll again.
 3. Read the per-lane requests (`LtpRequests`) and act on the active lanes:
    - **all 0x0** — training passed: go to LTS:P.
@@ -192,9 +201,13 @@ always what the PHY was last told: LTS:2 leaves every lane with no pattern and T
      what it is given; plumbob holds the state, and the state never differs from what the
      PHY was last told — so plumbob never sends a pattern no request and no state of its
      own accounts for.
+   With `TrainingConfig::on_ffe_change` set to `OnFfeChange::Restart`, a round that raised
+   a level writes `Config_1` again after the PHY has the levels, and LTS:3's time starts
+   again, as the HiSilicon SDK does. By default the time runs on, as in the AMD, Intel,
+   Xilinx and Amlogic drivers.
 4. Clear `FLT_update` so the sink can post its next request.
 
-If training has not passed within the poll limit, go to LTS:L and return
+If training has not passed within the time limit, go to LTS:L and return
 `FallbackRequired { reason: TrainingTimeout }` — or, under `FLT_no_timeout`, hold the link
 (see below). A timeout does not step down: only the sink's request does.
 
@@ -202,7 +215,7 @@ If training has not passed within the poll limit, go to LTS:L and return
 
 1. Stop the training patterns (no pattern on any lane) and send gap characters only
    (`set_frl_output(GapOnly)`). Clear `FLT_update`.
-2. Poll `UpdateFlags`, at most `TrainingConfig::frl_start_polls` times:
+2. Poll `UpdateFlags`, for at most the time `TrainingConfig::frl_start` gives:
    - **`source_test_update`** is handled as in LTS:3, before anything else, so `Success`
      is never returned with the PHY on restrictions the tester has replaced.
    - **`flt_update`** is checked next. If `frl_start` is set as well, the retrain wins,
@@ -216,8 +229,8 @@ If training has not passed within the poll limit, go to LTS:L and return
      `into_parts`.
    - **`flt_update`** — the sink requests retraining: go back to LTS:3, at most
      `TrainingConfig::max_retrains` times per `train` call. LTS:3 resumes from the state
-     LTS:P left: no pattern on any lane, the TxFFE levels as they were, with a fresh poll
-     limit; levels are reset only in LTS:2 and LTS:4. The Xilinx driver does the same: it
+     LTS:P left: no pattern on any lane, the TxFFE levels as they were, with its whole time
+     again; levels are reset only in LTS:2 and LTS:4. The Xilinx driver does the same: it
      clears the patterns on entering LTS:P and again on the retrain, and keeps its TxFFE
      adjustments. The next request after that goes to LTS:L and returns
      `FallbackRequired { reason: RetrainsExhausted }`, so the LTS:P ↔ LTS:3 cycle always
@@ -228,24 +241,29 @@ If training has not passed within the poll limit, go to LTS:L and return
      TMDS on the first request. `max_retrains: 0` gives the Intel series' fallback, except
      when `FRL_start` is set as well: Intel then clears both and passes, while plumbob
      clears `FRL_start` and falls back.
-3. If neither arrives within the limit, go to LTS:L and return
-   `FallbackRequired { reason: FrlStartTimeout }` — or, under `FLT_no_timeout`, hold the
-   link (see below).
+3. If neither arrives within the limit, what happens is `frl_start`'s:
+   - **`Fail(limit)`** (the default, 200 ms) — go to LTS:L and return
+     `FallbackRequired { reason: FrlStartTimeout }`, as the Intel series and the HiSilicon
+     SDK fail.
+   - **`Proceed(limit)`** — return `Success` with a `FrlStartNotSeen` warning, as the AMD
+     driver goes on to send video.
+   - **`Unlimited`** — never expires, as the Xilinx driver waits on.
 
+   Under `FLT_no_timeout` the link is held instead (see below), with any of the three.
 
 ### `FLT_no_timeout` — holding the link
 
 When the sink sets `FLT_no_timeout` it is under compliance test, and the test equipment
-controls the link. The LTS:2, LTS:3 and LTS:P limits are then replaced by
-`TrainingConfig::no_timeout_poll_cap`, and when that runs out plumbob does not fall back:
+controls the link. The LTS:2, LTS:3 and LTS:P limits, unlimited ones included, are then
+replaced by `TrainingConfig::no_timeout_cap`, and when that runs out plumbob does not fall back:
 it records `NoTimeoutCapReached` and returns `TrainingOutcome::NoTimeoutHold { rate }`
 with **no LTS:L**, leaving the link as it is (in LTS:3 or LTS:P the PHY and `Config_1`
-stay at `rate`; in LTS:2 nothing has been configured yet). Neither reference driver
-leaves FRL on its own timer under `FLT_no_timeout`: the Xilinx driver has no limit at all
-there, and the AMD driver returns success when its 500-poll cap runs out and skips the
-`FRL_start` wait. plumbob keeps a cap so that `train` always returns, and reports the
-truth rather than success; the caller decides whether to keep the link up for the test,
-train again, or call `exit_to_tmds`.
+stay at `rate`; in LTS:2 nothing has been configured yet). No surveyed driver leaves FRL on
+its own timer under `FLT_no_timeout`: the Xilinx driver has no limit there, the Amlogic
+driver none in LTS:3, and the AMD driver skips LTS:3 and the `FRL_start` wait. plumbob
+keeps a cap so that `train` always returns, and reports the truth rather than success; the
+caller decides whether to keep the link up for the test, train again, or call
+`exit_to_tmds`.
 
 One bound still falls back under `FLT_no_timeout`: a sink that keeps requesting
 retraining past `max_retrains` ends the attempt with `RetrainsExhausted` and LTS:L, as
@@ -272,7 +290,7 @@ driver checks every 250 ms) and calls `train` again when it is set.
    LTS:4 goes on through the initialisation of its LTS:2 (patterns cleared, gap
    characters only, `Config_0` written). `FLT_update` is cleared before `Config_1` is
    written, so the clear cannot remove the sink's first request at the new rate.
-4. Continue in LTS:3 at the new rate, with a fresh poll limit. The sink stays in FRL
+4. Continue in LTS:3 at the new rate, with its whole time again. The sink stays in FRL
    throughout; `FLT_ready` is not awaited again.
 
 ### LTS:L — Exit to TMDS
@@ -291,25 +309,44 @@ failed attempt applies whatever made it fail. The error is returned as
 did — `Exited`, or `Failed` with an `ExitError`: the first error of each end whose steps
 failed (an end without one has FRL off). If LTS:L fails after a fallback, `train` returns
 `TrainingError::ExitFailed` with the fallback reason and the `ExitError` instead of
-`FallbackRequired`. The trace records `ExitedToTmds` or `ExitToTmdsFailed`.
+`FallbackRequired`. The trace records each step that failed, then `ExitedToTmds` or
+`ExitToTmdsFailed`.
 
 `TrainingConfig::exit_to_tmds_on_error` (default `true`) turns the exit after an error
 off, for callers that want the sink and PHY as the error left them — a validation tool
 reading the sink's registers, for example. The error then reports `TmdsExit::Skipped`.
 
 While the sink sets `FLT_no_timeout`, an error does not lead to LTS:L either: the test
-equipment is in control, and the source does not leave FRL on its own, as when the poll
+equipment is in control, and the source does not leave FRL on its own, as when the
 cap runs out (`NoTimeoutHold`, below). One NACK must not end a compliance run; the
 Xilinx driver retries a failed read on its next tick and never leaves. The error reports
 `TmdsExit::HeldUnderTest`, and the caller decides whether to call `exit_to_tmds`. The
-flag is the one last read, as for the poll limits: an error after the tester cleared it
+flag is the one last read, as for the time limits: an error after the tester cleared it
 exits as usual.
 
 LTS:L is also available on its own, as `FrlTrainer::exit_to_tmds` (and
 `lts::exit_to_tmds` for other drivers): a link that trained has to come down again when
 the display is disabled or unplugged, or before a mode change, and a caller that turned
 `exit_to_tmds_on_error` off, or whose link was held under test, decides when to leave FRL. It can be called in any state and
-returns `Result<(), ExitError>`.
+returns `Result<(), ExitError>`; `exit_to_tmds_with_events` also reports its steps.
+
+### Stopping early
+
+The trainer takes a cancel flag, hdmi-hal's `Cancel` (`FrlTrainer::with_cancel`; `NoCancel`
+unless given). It is read at entry, before each read of a wait and before each rate is
+configured, never inside LTS:L, and plumbob never clears it. A read already made is acted
+on, so an attempt that has seen `FRL_start` succeeds. `train` then returns
+`Ok` with `TrainingOutcome::Cancelled { at, exit }`: `at` says where the flag was seen, and
+`exit` what LTS:L did. A cancel is never a `TrainingError`; on an unplugged sink LTS:L's
+writes fail and `exit` is `TmdsExit::Failed`.
+
+- At entry nothing is done, LTS:L included (`TmdsExit::Skipped`).
+- Elsewhere LTS:L follows, under `FLT_no_timeout` too: the stop is the caller's own, and
+  the surveyed drivers that write anything at teardown (AMD, Intel, Xilinx, Amlogic) write
+  `Config_1` with FRL off with or without the flag.
+  `TrainingConfig::exit_to_tmds_on_cancel: false` leaves both ends as they are.
+
+A wall-clock deadline is a `Cancel` implementation over a clock.
 
 ---
 
@@ -374,7 +411,7 @@ SCDC implementation.
 
 ```rust
 pub trait ScdcClient {
-    type Error;
+    type Error: DdcError;
 
     /// Status_Flags_0 bit 6.
     fn read_flt_ready(&mut self) -> Result<bool, Self::Error>;
@@ -401,12 +438,12 @@ one culvert method. A simulated implementation for testing needs only a register
 ```rust
 /// The outcome of an attempt with the warnings it produced.
 #[non_exhaustive]
-pub struct Trained {
-    pub outcome: TrainingOutcome,
+pub struct Trained<ScdcErr, PhyErr> {
+    pub outcome: TrainingOutcome<ScdcErr, PhyErr>,
     // private: a `Vec` with alloc, `MAX_WARNINGS` inline slots without
 }
 
-impl Trained {
+impl<ScdcErr, PhyErr> Trained<ScdcErr, PhyErr> {
     pub fn warnings(&self) -> &[TrainingWarning];
     pub fn iter_warnings(&self) -> impl Iterator<Item = &TrainingWarning>;
 }
@@ -416,25 +453,29 @@ impl Trained {
 pub enum TrainingWarning {
     /// A lane requested an undefined value (0x9–0xD): `count` times, the last `value`.
     UndefinedLtpRequest { lane: u8, value: u8, count: u32, in_use: bool },
+    /// The sink never set FRL_start; `FrlStartWait::Proceed` succeeded without it.
+    FrlStartNotSeen,
 }
 
 #[non_exhaustive]
-pub enum TrainingOutcome {
+pub enum TrainingOutcome<ScdcErr, PhyErr> {
     /// Training passed and the sink set FRL_start. The link is ready at this rate.
     Success { achieved_rate: HdmiForumFrl },
     /// Training did not succeed at any of the rates; the sink is back in TMDS.
     FallbackRequired { reason: FallbackReason },
-    /// FLT_no_timeout: the poll cap ran out; the link is left as it is, at `rate`.
+    /// FLT_no_timeout: the cap ran out; the link is left as it is, at `rate`.
     NoTimeoutHold { rate: HdmiForumFrl },
+    /// The cancel flag stopped the attempt.
+    Cancelled { at: CancelPoint, exit: TmdsExit<ScdcErr, PhyErr> },
 }
 
 #[non_exhaustive]
 pub enum FallbackReason {
-    /// LTS:2: FLT_ready did not assert within the poll limit.
+    /// LTS:2: FLT_ready did not assert in time.
     FltReadyTimeout,
-    /// LTS:3: the lanes did not pass within the poll limit.
+    /// LTS:3: the lanes did not pass in time.
     TrainingTimeout,
-    /// LTS:P: FRL_start did not assert within the poll limit.
+    /// LTS:P: FRL_start did not assert in time.
     FrlStartTimeout,
     /// LTS:4: the sink requested a lower rate than the last one in the list.
     RatesExhausted,
@@ -447,61 +488,75 @@ pub enum FallbackReason {
 pub struct TrainingConfig {
     /// Highest TxFFE level the source supports, written to Config_1. Default 3.
     pub ffe_levels: FfeLevels,
-    /// Poll limit for FLT_ready in LTS:2. Default 50 (100 ms at 2 ms per poll).
-    pub flt_ready_polls: u32,
-    /// Poll limit for LTS:3. Default 100 (200 ms at 2 ms per poll).
-    pub ltp_polls: u32,
-    /// Poll limit for FRL_start in LTS:P. Default 100 (200 ms at 2 ms per poll).
-    pub frl_start_polls: u32,
-    /// The LTS:2, LTS:3 and LTS:P limit while the sink sets FLT_no_timeout. Default 500.
-    pub no_timeout_poll_cap: u32,
+    /// LTS:2's wait for FLT_ready; `None` waits without limit. Default 300 ms.
+    pub flt_ready_timeout: Option<Duration>,
+    /// LTS:3's time, from its entry. Default 200 ms.
+    pub ltp_timeout: Duration,
+    /// LTS:P's wait for FRL_start. Default `Fail(200 ms)`.
+    pub frl_start: FrlStartWait,   // Fail(Duration) | Proceed(Duration) | Unlimited
+    /// The limit of all three while the sink sets FLT_no_timeout. Default 1 s.
+    pub no_timeout_cap: Duration,
+    /// Between two reads of a wait; zero reads back to back. Default 2 ms.
+    pub poll_interval: Duration,
+    /// Whether a TxFFE raise restarts LTS:3's time. Default `Continue`.
+    pub on_ffe_change: OnFfeChange,   // Continue | Restart
     /// Returns from LTS:P to LTS:3 allowed per train call. Default 3.
     pub max_retrains: u32,
     /// Whether an SCDC or PHY error is followed by LTS:L. Default true.
     pub exit_to_tmds_on_error: bool,
+    /// Whether a cancel is followed by LTS:L. Default true.
+    pub exit_to_tmds_on_cancel: bool,
 }
 ```
 
 Where the defaults come from:
 
-- **`flt_ready_polls`, 100 ms**, is HDMI 2.1's and the shortest of the references: the
-  Xilinx driver waits 100 ms, the AMD driver up to 105 polls at least 2 ms apart
-  (≈ 210 ms), the Intel series 250 ms. A sink that asserts `FLT_ready` within those
-  drivers' limits but after 100 ms ends the attempt with `FltReadyTimeout`; raise
-  `flt_ready_polls` for it.
-- **`frl_start_polls`, 200 ms**, is the AMD and Intel drivers' `FRL_start` wait; the
-  Xilinx driver has none.
+The timing defaults come from a survey of the AMD, Intel, Xilinx, Amlogic and HiSilicon
+sources (`reviews/frl-timing-refsurvey-2026-12` in the `stack` repository). Where they
+differ, the value is a choice.
+
+- **`flt_ready_timeout`, 300 ms**, chosen to cover every surveyed limit: the Xilinx driver
+  waits 100 ms, the AMD driver 220 ms, the Intel series 250 ms, the HiSilicon SDK about
+  300 ms. The Amlogic driver has no limit (`None`).
+- **`ltp_timeout`, 200 ms**, is the Xilinx, Intel, Amlogic and HiSilicon limit; the AMD
+  driver allows 220 ms, and 320 ms at 16 Gbps and above.
+- **`frl_start`, fail after 200 ms**: the AMD and Intel drivers wait 200 ms, the HiSilicon
+  SDK about 300 ms, the Amlogic driver 333 ms and then goes on waiting, and the Xilinx
+  driver has no limit.
+- **`poll_interval`, 2 ms**: the AMD, Xilinx and Intel drivers read LTS:3 and LTS:P every
+  2 ms or less. For LTS:2 the sources range from 1 to 40 ms.
+- **`no_timeout_cap`, 1 s**, is plumbob's own choice: no surveyed driver has a cap.
 - **`ffe_levels`, 3**, is the number the AMD and Intel drivers advertise, limited to the
   rate's maximum (3 up to 12 Gbps). With 0 the sink could request no TxFFE raises, and
   every 0xE would be ignored; a PHY that cannot apply TxFFE sets it to 0 explicitly.
-- **`no_timeout_poll_cap`, 500**, is the AMD driver's cap; what happens when it runs out
-  is plumbob's ("`FLT_no_timeout` — holding the link"). The Intel series does not handle
-  `FLT_no_timeout`.
 - **`max_retrains`, 3**, is the number of retries the AMD driver allows a failed
   procedure (up to four runs), applied here to retrains.
 
 ```rust
-impl<C: ScdcClient, P: FrlPhy> FrlTrainer<C, P> {
+impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay, X: Cancel> FrlTrainer<C, P, K, D, X> {
     /// Train over `rates` in order, stepping down when the sink requests it.
     pub fn train(&mut self, rates: &[HdmiForumFrl], config: &TrainingConfig)
-        -> Result<Trained, TrainingError<C::Error, P::Error>>;
+        -> Result<Trained<..>, TrainingError<..>>;
     /// `train(&[rate], config)`.
     pub fn train_at_rate(&mut self, rate: HdmiForumFrl, config: &TrainingConfig)
-        -> Result<Trained, TrainingError<C::Error, P::Error>>;
+        -> Result<Trained<..>, TrainingError<..>>;
     /// `train` and `train_at_rate`, also returning a `TrainingTrace` (alloc), whatever
     /// the result.
     pub fn train_traced(&mut self, rates: &[HdmiForumFrl], config: &TrainingConfig)
-        -> (Result<Trained, TrainingError<C::Error, P::Error>>, TrainingTrace);
+        -> (Result<Trained<..>, TrainingError<..>>, TrainingTrace);
     pub fn train_at_rate_traced(&mut self, rate: HdmiForumFrl, config: &TrainingConfig)
-        -> (Result<Trained, TrainingError<C::Error, P::Error>>, TrainingTrace);
+        -> (Result<Trained<..>, TrainingError<..>>, TrainingTrace);
     /// `train`, calling `record` with each event as it occurs; no allocator needed.
     pub fn train_with_events<F: FnMut(TrainingEvent)>(&mut self, rates: &[HdmiForumFrl],
         config: &TrainingConfig, record: &mut F)
-        -> Result<Trained, TrainingError<C::Error, P::Error>>;
+        -> Result<Trained<..>, TrainingError<..>>;
     /// LTS:L on demand: turn FRL off at both ends; the sink is back in TMDS.
     pub fn exit_to_tmds(&mut self) -> Result<(), ExitError<C::Error, P::Error>>;
-    // `new` and `into_parts` construct the trainer and recover the client and PHY;
-    // `scdc`, `scdc_mut`, `phy` and `phy_mut` reach them in between (for example to start
+    pub fn exit_to_tmds_with_events<F: FnMut(TrainingEvent)>(&mut self, record: &mut F)
+        -> Result<(), ExitError<C::Error, P::Error>>;
+    // `new(scdc, phy, clock, delay)`, `with_cancel` and `into_parts` construct the trainer
+    // and recover its five parts; `clock`,
+    // `scdc`, `scdc_mut`, `phy` and `phy_mut` reach the others in between (for example to start
     // video with `phy_mut().set_frl_output(FrlOutput::Active)` after `Success`).
 }
 
@@ -543,70 +598,85 @@ additive, and code written against a bare `no_std` build must keep compiling whe
 crate enables `alloc` (the stack's design principles now ask this of every crate; the
 others follow at their next breaking release). Another difference fits a
 procedure that polls: a sink may repeat an anomaly on every round, so repeats are merged
-into one warning per kind and lane, with a count. An attempt then produces at most five
-warnings — lanes 0–2, and lane 3 in and out of use — so the `MAX_WARNINGS` (5) slots
-without `alloc` never drop one. The trace records every occurrence.
+into one warning per kind and lane, with a count. An attempt then produces at most six
+warnings — lanes 0–2, lane 3 in and out of use, and `FrlStartNotSeen` — so the
+`MAX_WARNINGS` (6) slots without `alloc` never drop one.
 
 ---
 
 ## Diagnostics
 
-The trace is an ordered event log from LTS:2 to the terminal state, so a driver or
-diagnostic tool can reconstruct the whole attempt without reading internal state.
+Training reports what it did as events, in order, from `Started` to `Ended`, so a driver or
+diagnostic tool can reconstruct the attempt without reading internal state.
 
 ### `TrainingEvent`
 
 ```rust
 #[non_exhaustive]
-pub enum TrainingEvent {
-    /// The sink's Source_Test_Configuration was read (LTS:2 or LTS:3).
-    SourceTestConfigRead { config: SourceTestConfig },  // all six bits, as read
-    /// LTS:2: FLT_ready asserted after this many polls.
+pub struct TrainingEvent { pub at: Timestamp, pub kind: TrainingEventKind }
+
+#[non_exhaustive]
+pub enum TrainingEventKind {
+    // The call
+    Started { config: TrainingConfig, rates: RateList },
+    Refused { reason: RefusalReason },   // a list that cannot be trained; no `Started`
+    Ended { end: TrainingEnd, exit: ExitStatus },   // the last event of every call
+    // LTS:2 and LTS:4
+    SourceTestConfigRead { config: SourceTestConfig },  // all six bits (LTS:2, LTS:3, LTS:P)
     FltReady { after_polls: u32 },
-    /// LTS:2: FLT_ready did not assert.
-    FltReadyTimeout { polls: u32 },
-    /// LTS:2 or LTS:4: Config_1 written with this rate.
+    FltReadyTimeout { polls: u32, clock_stalled: bool },
     RateConfigured { rate: HdmiForumFrl, ffe_levels: FfeLevels },
-    /// LTS:3: the sink posted new requests (one event per FLT_update, not per poll).
-    LtpRequested { requests: LtpRequests },
-    /// LTS:3: a lane's TxFFE level was raised in response to 0xE.
-    FfeRaised { lane: u8, level: u8 },
-    /// LTS:3: a lane requested an undefined value (0x9–0xD). A lane in use keeps its
-    /// pattern and TxFFE level; lane 3 at a 3-lane rate is not in use.
-    UndefinedLtpRequest { lane: u8, value: u8, in_use: bool },
-    /// LTS:3: all active lanes reported 0x0.
-    TrainingPassed { after_polls: u32 },
-    /// LTS:4: the sink requested a lower rate; training continues at `to`.
     RateLowered { from: HdmiForumFrl, to: HdmiForumFrl },
-    /// LTS:4: the sink requested a lower rate than the last one in the list.
     RatesExhausted,
-    /// LTS:3: training did not pass within the poll limit.
-    TrainingTimeout { polls: u32 },
-    /// LTS:P: FRL_start and FLT_update were set together; the retrain wins.
+    // LTS:3
+    LtpRequested { requests: LtpRequests },
+    FfeRaised { lane: u8, level: u8 },
+    UndefinedLtpRequest { lane: u8, value: u8, in_use: bool },
+    TrainingPassed { after_polls: u32 },
+    TrainingTimeout { polls: u32, clock_stalled: bool },
+    // LTS:P
     FrlStartWithRetrain,
-    /// LTS:P: the sink requested retraining (FLT_update) before FRL_start.
     RetrainRequested,
-    /// LTS:P: the sink requested retraining once more after max_retrains retrains.
     RetrainsExhausted { retrains: u32 },
-    /// LTS:P: FRL_start asserted. Training succeeded.
     FrlStart { after_polls: u32 },
-    /// LTS:P: FRL_start did not assert.
-    FrlStartTimeout { polls: u32 },
-    /// FLT_no_timeout: the poll cap ran out (LTS:2, LTS:3 or LTS:P); the link is held.
-    NoTimeoutCapReached { polls: u32 },
-    /// LTS:L: FRL was turned off at both ends; the sink is back in TMDS.
+    FrlStartTimeout { polls: u32, clock_stalled: bool },
+    FrlStartNotSeen { polls: u32, clock_stalled: bool },
+    // Any wait
+    NoTimeoutCapReached { polls: u32, clock_stalled: bool },
+    EventsLeftOut { count: u32 },
+    // Failures and LTS:L
+    ScdcStepFailed { step: TrainingStep, kind: DdcErrorKind, ends: bool },
+    PhyStepFailed { step: TrainingStep, ends: bool },
+    ExitStarted,   // only from `exit_to_tmds_with_events`
     ExitedToTmds,
-    /// LTS:L: a step failed on the SCDC side, the PHY side, or both.
     ExitToTmdsFailed { scdc: bool, phy: bool },
 }
 ```
 
+`Ended` says how the call ended (`TrainingEnd`: success, fallback with its reason,
+no-timeout hold, cancelled, SCDC error, PHY error or refused) and what LTS:L did
+(`ExitStatus`: not run, skipped, held under test, exited or failed). Events carry no error
+values, only an SCDC error's `DdcErrorKind` and the step that failed, so an event is `Copy`
+with no type parameters; the values are in the outcome or the `TrainingError`.
+
+**Bound.** `max_events(rates, max_retrains)` is the most events one call records, so a
+caller without `alloc` can size a buffer that drops nothing. To keep it finite, the three
+kinds a sink drives (`SourceTestConfigRead`, `LtpRequested`, `UndefinedLtpRequest`) are
+recorded only when their value changes, and at most `MAX_SINK_EVENTS_PER_PASS` (16) of them
+in one LTS:3 or LTS:P pass; `EventsLeftOut` then says how many more there were. Warnings are
+counted before this, and `FfeRaised` is bounded by the levels. An event is 128 bytes on a
+64-bit host, mostly `Started`'s configuration, and the bound with the default retrains is
+217 for one rate and 597 for six; a caller without the memory keeps what it needs in the
+callback.
+
 ### `TrainingTrace`
 
-The rates passed in, the `TrainingConfig` in force (so poll counts can be read against their
-limits), and the ordered `events`. It requires the `alloc` feature.
+The rates passed in, the `TrainingConfig` in force, and the `events`. It requires the
+`alloc` feature.
 
 ### Interpreting the trace
+
+The kinds of two successful attempts, without their stamps, `Started` and `Ended`:
 
 ```
 SourceTestConfigRead { config: SourceTestConfig { txffe_pre_shoot_only: false, txffe_de_emphasis_only: false, txffe_no_ffe: false, flt_no_timeout: false, dsc_frl_max: false, frl_max: false } }
@@ -636,9 +706,8 @@ FrlStart { after_polls: 4 }
 A timeout in LTS:2 means the sink did not prepare at this rate; one in LTS:3 means lanes
 did not converge (signal integrity or equalization); one in LTS:P means training passed but
 the sink never released the link. `RateLowered` means the sink itself judged a rate
-unattainable, and `RatesExhausted` that it judged every listed rate unattainable. Every
-`FallbackRequired` trace ends with `ExitedToTmds`; a trace ending with `ExitToTmdsFailed`
-belongs to a `TrainingError`.
+unattainable, and `RatesExhausted` that it judged every listed rate unattainable. A
+`FallbackRequired` trace ends with `ExitedToTmds` and `Ended`.
 
 ---
 
@@ -655,7 +724,10 @@ how to read and write them.
 
 **plumbob's responsibility toward the SCDC layer:** sequence the calls through LTS:2,
 LTS:3 and LTS:P, clear the flags it has serviced, and return the sink to TMDS when an
-attempt fails. That sequencing, the poll limits and the outcome live here.
+attempt fails. That sequencing, the time limits and the outcome live here. Its methods do
+not have to wait: plumbob delays between reads itself, and a method that does wait only
+stretches the interval. Its error type implements hdmi-hal's `DdcError`, so an event can say
+what kind of failure it saw.
 
 The rule: if it touches state across multiple register accesses, timeout logic, or the
 decision of what to do with a register value, it belongs in plumbob. If it reads or writes
@@ -731,14 +803,14 @@ available depending on the target environment:
 
 **`no_std` (no allocator)**
 
-The full training state machine is available. `FrlTrainer<C, P>` is stack-allocated;
+The full training state machine is available. `FrlTrainer` is stack-allocated;
 `TrainingConfig`, `TrainingOutcome`, `TrainingError`, and all owned protocol types
 (`LtpReq`, `LtpRequests`, `FfeLevels`, `UpdateFlags`, …) are stack-allocated. No heap
 use anywhere in the training loop. This tier covers bare-metal and firmware targets.
 
-The training future is 456 bytes in this tier, and 432 with `alloc` (where `Trained`
+The training future is 520 bytes in this tier, and 488 with `alloc` (where `Trained`
 holds its warnings in a `Vec` rather than inline), measured over the sync driver's I/O
-with zero-sized error types and Rust 1.94 (larger error types add their size); an `async` I/O implementation adds the size of its own futures. Where it
+with zero-sized error types and clock, and Rust 1.94 (larger error types add their size); an `async` I/O implementation adds the size of its own futures. Where it
 lives depends on the driver: `FrlTrainer` (sync) keeps it on the caller's stack for the
 duration of `train`, while under an async executor such as Embassy it is part of the
 task's future and so lives wherever the task is stored, typically in static memory. A
@@ -773,10 +845,10 @@ on `plumbob` for the state machine and all shared types; `culvert-async` impleme
 
 ```rust
 pub trait TrainingIo {
-    type ScdcError;
+    type ScdcError: DdcError;
     type PhyError;
     // The SCDC operations of `ScdcClient` and the four `FrlPhy` operations, as
-    // `async fn`s.
+    // `async fn`s; `now`, `async fn delay` and `cancelled`.
     async fn read_flt_ready(&mut self) -> Result<bool, Self::ScdcError>;
     async fn send_ltp(&mut self, patterns: LanePatterns) -> Result<(), Self::PhyError>;
     // …
@@ -789,7 +861,7 @@ pub fn run<Io: TrainingIo, F: FnMut(TrainingEvent)>(
     rates: &[HdmiForumFrl],
     config: &TrainingConfig,
     record: &mut F,
-) -> impl Future<Output = Result<Trained, TrainingError<Io::ScdcError, Io::PhyError>>>;
+) -> impl Future<Output = Result<Trained<..>, TrainingError<..>>>;
 
 pub async fn exit_to_tmds<Io: TrainingIo, F: FnMut(TrainingEvent)>(
     io: &mut Io,
@@ -801,8 +873,8 @@ pub async fn exit_to_tmds<Io: TrainingIo, F: FnMut(TrainingEvent)>(
 with no I/O of its own. Drivers supply the I/O:
 
 - **`FrlTrainer` (sync).** An adapter implements `TrainingIo` over the trainer's
-  `ScdcClient` and `FrlPhy`; each method is the sync call itself, so its future is ready
-  when first polled. The trainer polls `run` once with `core::task::Waker::noop()` (stable
+  `ScdcClient`, `FrlPhy`, `Clock` and `Delay`; each method is the sync call itself, so its
+  future is ready when first polled. The trainer polls `run` once with `core::task::Waker::noop()` (stable
   since Rust 1.85, plumbob's MSRV) and it completes: no executor, no runtime, `no_std`.
   A `Pending` there would be a plumbob bug and panics.
 - **`plumbob-async`.** An adapter over async `ScdcClient` and `FrlPhy` implementations,
@@ -889,73 +961,37 @@ and recorded by `hdmi-hal-i2c-dev`'s `StubPhy`):
 
 ## How long one `train` call can take
 
-Every state polls a bounded number of times, so `train` always returns. The bound, in
-polls (reads of `FLT_ready` or `Update_0`), is:
+Every wait is limited (unless the configuration says otherwise), so `train` returns. The
+bound, in time, is:
 
 ```text
-flt_ready_polls                               LTS:2, once per call
-+ (n_rates + max_retrains) × ltp_polls        LTS:3: the first rate, each step down
-                                              (at most n_rates − 1), each retrain
-+ (max_retrains + 1) × frl_start_polls        LTS:P: the first pass and each retrain
+flt_ready_timeout                              LTS:2, once per call
++ (n_rates + max_retrains) × ltp_timeout       LTS:3: the first rate, each step down
+                                               (at most n_rates − 1), each retrain
++ (max_retrains + 1) × frl_start's limit       LTS:P: the first pass and each retrain
 ```
 
-While the sink sets `FLT_no_timeout`, each of the three limits is `no_timeout_poll_cap`
-instead. Each LTS:3 and LTS:P entry gets a fresh limit, and `n_rates` is at most six (a
-valid list is strictly descending FRL rates), so the bound is finite for every list
-`train` accepts. With the defaults, at one poll every 2 ms:
+While the sink sets `FLT_no_timeout`, each of the three limits is `no_timeout_cap` instead.
+`n_rates` is at most six (a valid list is strictly descending FRL rates). With the defaults:
 
 | | 1 rate | 6 rates |
 |---|---|---|
-| Normal limits (50 / 100 / 100, 3 retrains) | 850 polls, ≈ 1.7 s | 1350 polls, ≈ 2.7 s |
-| `FLT_no_timeout` throughout (cap 500) | 4500 polls, ≈ 9 s | 7000 polls, ≈ 14 s |
+| Normal limits | 1.9 s | 2.9 s |
+| `FLT_no_timeout` throughout | 9 s | 14 s |
+| `on_ffe_change: Restart`, added | up to 2.4 s | up to 13.2 s |
 
-These are worst cases: a sink that answers late in every state, steps down through the
-whole list and retrains as often as allowed. The SCDC and PHY operations between polls
-add to the wall-clock time; how long a poll lasts is the `ScdcClient` implementation's,
-since plumbob counts polls, not time.
+The SCDC and PHY operations add their own time, and each wait makes its last read at or
+after its limit. `Restart`'s figures are 200 ms for each of the three raises on each lane at
+each rate. `flt_ready_timeout: None` and `FrlStartWait::Unlimited` have no worst case: the
+wait ends on the sink or the cancel flag.
 
-Two consequences for implementers:
+How a caller keeps a call shorter:
 
-- **The polled methods must actually wait.** If `read_flt_ready` and `read_update_flags`
-  return at bus speed instead of waiting the poll interval, every limit shrinks in
-  proportion: 100 polls of I²C reads last a few milliseconds, not 200 ms, and training
-  times out early.
-- **Async: an operation that never waits never yields.** `plumbob-async` runs the state
-  machine with `.await` on each operation; an `ScdcClient` whose futures are always ready
-  (a blocking bus wrapped in `async fn`, say, with no timer) keeps the executor for the
-  whole call. Awaiting the poll interval is what lets other tasks run.
-
-How a caller keeps a call shorter than the worst case:
-
-- **Lower the limits.** All five are `TrainingConfig` fields. `max_retrains: 0` alone
-  removes the retrain terms: `flt_ready_polls + n_rates × ltp_polls + frl_start_polls`.
-  A lower `no_timeout_poll_cap` ends a compliance test sooner, in `NoTimeoutHold`.
+- **Lower the limits.** `max_retrains: 0` alone removes the retrain terms; a lower
+  `no_timeout_cap` ends a compliance test sooner, in `NoTimeoutHold`.
 - **Pass fewer rates.** Each rate after the first can add an LTS:3 pass.
-- **Set the poll interval.** It is the `ScdcClient` implementation's, so the wall-clock
-  time per poll is the implementer's to choose.
-- **Async: cancel.** Drop the `train` future (after a `select!` or `timeout`) and call
-  `exit_to_tmds()`; see plumbob-async's "Cancellation". The `ScdcClient` stop below needs
-  no second call.
-- **A wall-clock deadline (or any other reason to stop) lives in the `ScdcClient`.** The
-  polled reads (`read_flt_ready`, `read_update_flags`) already run on every poll and wait
-  the poll interval, so that is where the caller checks its clock, a cancel flag or
-  anything else. To stop, fail **one** polled read with an error of your own, say a
-  `Deadline` variant of the client's error type, and pass every later call through:
-  plumbob stops, runs LTS:L, and `train` returns `TrainingError::Scdc { error: Deadline,
-  exit: TmdsExit::Exited }`, the link back in TMDS.
+- **Cancel** ("Stopping early" above), for a deadline or any other reason.
 
-  LTS:L's `read_update_flags` (to clear a pending `FLT_update`) is a single read, not a
-  poll, but the client cannot tell it apart: it is the same method. So **never fail a read
-  made after a `write_frl_config` with `HdmiForumFrl::NotSupported`**: that is LTS:L's
-  first SCDC write, made just before its read, and a later write with an FRL rate means an
-  attempt has started again. If the deadline passes while the attempt is already ending
-  (a timeout, a fallback, `exit_to_tmds`), the client lets it end with its own result. A
-  client that fails LTS:L's read anyway turns the result into `ExitFailed` (after a
-  fallback) or `TmdsExit::Failed`, and leaves a pending `FLT_update` set. A test runs this
-  client with the deadline on LTS:L's read, with and without the rule.
-
-  The exit is not `Exited` in two cases: with `TrainingConfig::exit_to_tmds_on_error` off
-  it is `TmdsExit::Skipped` (LTS:L does not run), and while the sink sets `FLT_no_timeout`
-  an error leaves the link as it is (`TmdsExit::HeldUnderTest`); `no_timeout_poll_cap`
-  bounds that case. This works the same in sync and async code; plumbob has no separate
-  stop hook, because the poll interval, the limits above and this already cover it.
+In async code the wait between reads is the `Delay`'s, so a delay that yields lets other
+tasks run. A `poll_interval` of zero, or a `Delay` that blocks, keeps the executor for the
+whole wait.

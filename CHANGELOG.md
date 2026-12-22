@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **The waits are timed, not counted.** `TrainingConfig` replaces `flt_ready_polls`,
+  `ltp_polls`, `frl_start_polls` and `no_timeout_poll_cap` with `flt_ready_timeout`,
+  `ltp_timeout`, `frl_start` (`FrlStartWait`) and `no_timeout_cap`. `FrlTrainer::new` takes
+  an hdmi-hal `Clock` and `Delay`, and `into_parts` returns five parts.
+- **`ScdcClient`'s methods no longer have to wait** the poll interval: plumbob delays between
+  reads (`poll_interval`). A client that stops training by failing one polled read still
+  does, as with any error; a cancel flag is the supported way.
+- **`ScdcClient::Error` must implement `DdcError`**, as `TrainingIo::ScdcError` must.
+- **`TrainingIo`** gains `now`, `delay` and `cancelled`.
+- **`TrainingOutcome` and `Trained` take the SCDC and PHY error types**, and `TrainingOutcome`
+  gains `Cancelled`.
+- **`TrainingEvent` is a time stamp and a `TrainingEventKind`**, which holds the old
+  variants. Timeouts and `NoTimeoutCapReached` gain `clock_stalled`.
+- **The default LTS:2 limit is 300 ms** (it was 50 polls, documented as 100 ms), and the cap
+  under `FLT_no_timeout` 1 s (it was 500 polls).
+
+### Added
+
+- A cancel flag: `FrlTrainer::with_cancel`, `CancelPoint`, and
+  `TrainingConfig::exit_to_tmds_on_cancel`.
+- `FrlStartWait::Proceed` with `TrainingWarning::FrlStartNotSeen`, `FrlStartWait::Unlimited`,
+  an unlimited `FLT_ready` wait, `poll_interval` and `OnFfeChange`.
+- `lts::MAX_READS_WITHOUT_PROGRESS`, the guard against a clock that stands still.
+- The events `Started`, `Refused`, `Ended`, `ScdcStepFailed`, `PhyStepFailed`,
+  `ExitStarted`, `FrlStartNotSeen` and `EventsLeftOut`, `exit_to_tmds_with_events`, and the
+  bound `max_events` (with `MAX_EXIT_EVENTS` and `MAX_SINK_EVENTS_PER_PASS`).
+- `Cancel`, `NoCancel`, `Clock`, `Delay`, `Timestamp`, `DdcError` and `DdcErrorKind` are
+  re-exported.
+
 ### Internal
 
 - Mutation testing (cargo-mutants) runs the shared workflow in `ashlar-display/.github`: on
