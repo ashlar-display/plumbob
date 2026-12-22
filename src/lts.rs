@@ -103,6 +103,9 @@ pub trait TrainingIo {
 /// followed by LTS:L unless [`TrainingConfig::exit_to_tmds_on_cancel`] is off. A read
 /// already made is acted on, so an attempt that has seen `FRL_start` succeeds.
 ///
+/// A failure with the flag set, of an operation or of a fallback's LTS:L, is a cancel too
+/// ([`CancelPoint::FailedOperation`]), and LTS:L follows the cancel settings.
+///
 /// On an SCDC or PHY error, `run` performs LTS:L before returning, unless
 /// [`TrainingConfig::exit_to_tmds_on_error`] is off; the returned [`TrainingError`] says
 /// whether FRL is off at both ends.
@@ -558,6 +561,27 @@ fn exit_failed<ScdcErr, PhyErr>(error: &ExitError<ScdcErr, PhyErr>) -> ExitStatu
     }
 }
 
+/// The event naming the step `fault` came from, and how an attempt it ends is recorded.
+fn step_failed<S: DdcError, P>(fault: &Fault<S, P>) -> (TrainingEventKind, TrainingEnd) {
+    match fault {
+        Fault::Scdc(step, error) => (
+            TrainingEventKind::ScdcStepFailed {
+                step: *step,
+                kind: error.kind(),
+                ends: true,
+            },
+            TrainingEnd::ScdcError,
+        ),
+        Fault::Phy(step, _) => (
+            TrainingEventKind::PhyStepFailed {
+                step: *step,
+                ends: true,
+            },
+            TrainingEnd::PhyError,
+        ),
+    }
+}
+
 /// The state machine, borrowing the I/O for one attempt.
 struct Machine<'a, Io> {
     io: &'a mut Io,
@@ -616,6 +640,15 @@ impl<Io: TrainingIo> Machine<'_, Io> {
             .await;
         // An error or a cancel can end a pass with no event of its own.
         observer.end_pass(self.io.now());
+        // A failure with the flag set is part of the stop, not an error of its own.
+        let states = match states {
+            Err(fault) if self.io.cancelled() => {
+                let (failed, _) = step_failed(&fault);
+                self.emit(&mut |event| observer.observe(event), failed);
+                Ok(End::Cancelled(CancelPoint::FailedOperation))
+            }
+            states => states,
+        };
         let (result, end, exit) = match states {
             Ok(End::Success(achieved_rate)) => (
                 Ok(TrainingOutcome::Success { achieved_rate }),
@@ -650,6 +683,7 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                 )
             }
             Ok(End::Fallback(reason)) => {
+                let mut end = TrainingEnd::Fallback(reason);
                 let (result, status) = match self
                     .exit_to_tmds(&mut |event| observer.observe(event))
                     .await
@@ -660,29 +694,23 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                     ),
                     Err(error) => {
                         let status = exit_failed(&error);
-                        (Err(TrainingError::ExitFailed { reason, error }), status)
+                        let result = if self.io.cancelled() {
+                            // As above: LTS:L has run, and failed, during a stop.
+                            end = TrainingEnd::Cancelled(CancelPoint::FailedOperation);
+                            Ok(TrainingOutcome::Cancelled {
+                                at: CancelPoint::FailedOperation,
+                                exit: TmdsExit::Failed(error),
+                            })
+                        } else {
+                            Err(TrainingError::ExitFailed { reason, error })
+                        };
+                        (result, status)
                     }
                 };
-                (result, TrainingEnd::Fallback(reason), status)
+                (result, end, status)
             }
             Err(fault) => {
-                let (failed, end) = match &fault {
-                    Fault::Scdc(step, error) => (
-                        TrainingEventKind::ScdcStepFailed {
-                            step: *step,
-                            kind: error.kind(),
-                            ends: true,
-                        },
-                        TrainingEnd::ScdcError,
-                    ),
-                    Fault::Phy(step, _) => (
-                        TrainingEventKind::PhyStepFailed {
-                            step: *step,
-                            ends: true,
-                        },
-                        TrainingEnd::PhyError,
-                    ),
-                };
+                let (failed, end) = step_failed(&fault);
                 self.emit(&mut |event| observer.observe(event), failed);
                 let exit = if !config.exit_to_tmds_on_error {
                     TmdsExit::Skipped

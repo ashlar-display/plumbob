@@ -340,6 +340,12 @@ on, so an attempt that has seen `FRL_start` succeeds. `train` then returns
 `exit` what LTS:L did. A cancel is never a `TrainingError`; on an unplugged sink LTS:L's
 writes fail and `exit` is `TmdsExit::Failed`.
 
+An operation that fails as the flag is set, such as a read cut off by the unplug the flag
+reports, is part of the stop: the outcome is `Cancelled` at
+`CancelPoint::FailedOperation`, and the failed step is in the events. LTS:L then follows
+the cancel settings below, not `exit_to_tmds_on_error` or the `FLT_no_timeout` hold. So
+does a fallback whose LTS:L fails with the flag set; LTS:L has run, and is not repeated.
+
 - At entry nothing is done, LTS:L included (`TmdsExit::Skipped`).
 - Elsewhere LTS:L follows, under `FLT_no_timeout` too: the stop is the caller's own, and
   the surveyed drivers that write anything at teardown (AMD, Intel, Xilinx, Amlogic) write

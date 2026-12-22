@@ -53,6 +53,10 @@ pub enum CancelPoint {
     Training(HdmiForumFrl),
     /// LTS:P at this rate, before a read.
     FrlStart(HdmiForumFrl),
+    /// An SCDC or PHY operation failed and the flag was set by then: the failure is taken
+    /// as part of the stop (an unplugged sink), not reported as a [`TrainingError`]. The
+    /// failed step is in the events.
+    FailedOperation,
 }
 
 /// The result of a training attempt.
@@ -83,8 +87,9 @@ pub enum TrainingOutcome<ScdcErr, PhyErr> {
         rate: HdmiForumFrl,
     },
     /// The caller's cancel flag stopped the attempt. Never a failure, so never a
-    /// [`TrainingError`]: an unplugged sink cannot take LTS:L's writes, and `exit` then
-    /// says so.
+    /// [`TrainingError`], even when an operation failed as the flag was set
+    /// ([`CancelPoint::FailedOperation`]): an unplugged sink cannot take LTS:L's writes,
+    /// and `exit` then says so.
     #[non_exhaustive]
     Cancelled {
         /// Where the flag was seen.

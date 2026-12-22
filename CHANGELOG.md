@@ -28,7 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - A cancel flag: `FrlTrainer::with_cancel`, `CancelPoint`, and
-  `TrainingConfig::exit_to_tmds_on_cancel`.
+  `TrainingConfig::exit_to_tmds_on_cancel`. A failure with the flag set is a cancel too
+  (`CancelPoint::FailedOperation`), not a `TrainingError`.
 - `FrlStartWait::Proceed` with `TrainingWarning::FrlStartNotSeen`, `FrlStartWait::Unlimited`,
   an unlimited `FLT_ready` wait, `poll_interval` and `OnFfeChange`.
 - `lts::MAX_READS_WITHOUT_PROGRESS`, the guard against a clock that stands still.

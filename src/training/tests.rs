@@ -3508,6 +3508,49 @@ fn a_failed_lts_l_after_a_cancel_is_an_outcome_not_an_error() {
     assert_eq!(phy_rates(&phy), [HdmiForumFrl::NotSupported]);
 }
 
+#[test]
+fn a_read_that_fails_with_the_flag_set_is_a_cancel() {
+    // An unplug: the flag is set during the read of FLT_ready, which fails.
+    let sink = SimSink::new().fail_call(SinkOp::ReadFltReady, 1);
+    let (outcome, sink, phy) = cancel_at(sink, 2, &[RATE], &TrainingConfig::default());
+    let at = CancelPoint::FailedOperation;
+    assert_eq!(outcome, cancelled(at, TmdsExit::Exited));
+    assert_in_tmds(&sink, &phy);
+}
+
+#[test]
+fn a_failure_with_the_flag_set_follows_the_cancel_settings() {
+    let at = CancelPoint::FailedOperation;
+    // The caller asked for the stop, so FLT_no_timeout does not hold the link.
+    let sink = SimSink::new()
+        .source_test(NO_TIMEOUT)
+        .fail_call(SinkOp::ReadFltReady, 1);
+    let (outcome, ..) = cancel_at(sink, 2, &[RATE], &TrainingConfig::default());
+    assert_eq!(outcome, cancelled(at, TmdsExit::Exited));
+    // `exit_to_tmds_on_cancel` decides, not `exit_to_tmds_on_error`.
+    let config = TrainingConfig {
+        exit_to_tmds_on_cancel: false,
+        ..TrainingConfig::default()
+    };
+    let sink = SimSink::new().fail_call(SinkOp::ReadFltReady, 1);
+    let (outcome, sink, _) = cancel_at(sink, 2, &[RATE], &config);
+    assert_eq!(outcome, cancelled(at, TmdsExit::Skipped));
+    assert_eq!(frl_configs(&sink), []);
+}
+
+#[test]
+fn a_fallback_whose_lts_l_fails_with_the_flag_set_is_a_cancel() {
+    // FLT_ready's only read sets the flag and ends the wait; then LTS:L cannot write.
+    let config = TrainingConfig {
+        flt_ready_timeout: Some(Duration::ZERO),
+        ..TrainingConfig::default()
+    };
+    let sink = SimSink::new().fail(SinkOp::WriteFrlConfig);
+    let (outcome, ..) = cancel_at(sink, 2, &[RATE], &config);
+    let exit = TmdsExit::Failed(exit_error(true, false));
+    assert_eq!(outcome, cancelled(CancelPoint::FailedOperation, exit));
+}
+
 // --- Events
 
 /// Every event of one call, and the clock it ran on.
