@@ -202,11 +202,11 @@ mod tests {
             reason: FallbackReason::TrainingTimeout,
         });
         trained.observe(&undefined(0, 0x9, true));
-        let TrainingWarning::UndefinedLtpRequest { count, .. } = &mut trained.warnings_mut()[0]
-        else {
-            panic!("an undefined request warning");
-        };
-        *count = u32::MAX;
+        for warning in trained.warnings_mut() {
+            if let TrainingWarning::UndefinedLtpRequest { count, .. } = warning {
+                *count = u32::MAX;
+            }
+        }
         trained.observe(&undefined(0, 0x9, true));
         assert!(matches!(
             trained.iter_warnings().next(),

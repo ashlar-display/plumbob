@@ -4128,3 +4128,323 @@ fn each_pass_counts_its_limits_from_zero() {
     // The first pass also has LTS:2's source test read.
     assert_eq!(left_out, [3, 2]);
 }
+
+// --- Every path, through one instantiation
+
+/// One call with one set of types, whatever the path: the flag is set during the
+/// `cancel_at`th polled read (0: before the call).
+///
+/// Coverage of generic code counts a function's best single instantiation, so the paths are
+/// also taken together through this one.
+fn one_call(
+    sink: SimSink,
+    phy: SimPhy,
+    cancel_at: u32,
+    rates: &[HdmiForumFrl],
+    config: &TrainingConfig,
+) -> (
+    Result<Outcome, TrainingError<(), ()>>,
+    Vec<TrainingEventKind>,
+) {
+    let flag = AtomicBool::new(cancel_at == 0);
+    let client = CancelAt {
+        sink,
+        flag: &flag,
+        read: cancel_at,
+        reads: 0,
+    };
+    let mut trainer = trainer(client, phy).with_cancel(&flag);
+    let mut events = Vec::new();
+    let result = trainer
+        .train_with_events(rates, config, &mut |event| events.push(event.kind))
+        .map(|trained| trained.outcome);
+    (result, events)
+}
+
+#[test]
+fn every_path_ends_as_it_should() {
+    const NEVER: u32 = u32::MAX;
+    let default = TrainingConfig::default();
+    let restart = TrainingConfig {
+        on_ffe_change: OnFfeChange::Restart,
+        ..default
+    };
+    let proceed = TrainingConfig {
+        frl_start: FrlStartWait::Proceed(reads(3)),
+        ..default
+    };
+    let no_retrains = TrainingConfig {
+        max_retrains: 0,
+        ..default
+    };
+    let ready = || SimSink::new().flt_ready_after(0);
+    let passing = || ready().round(0, all(LtpReq::None));
+    let success = |rate| {
+        Ok(TrainingOutcome::Success {
+            achieved_rate: rate,
+        })
+    };
+    let stopped = |at| Ok(cancelled(at, TmdsExit::Exited));
+    let lower = HdmiForumFrl::Rate3Gbps3Lanes;
+
+    let cases: Vec<(&str, SimSink, u32, &TrainingConfig, _)> = std::vec![
+        (
+            "success",
+            passing().frl_start_after(0),
+            NEVER,
+            &default,
+            success(RATE),
+        ),
+        (
+            "a raise, a retrain and new restrictions",
+            ready()
+                .round(0, all(LtpReq::FfeChange))
+                .round_with_source_test(0, all(LtpReq::Lfsr0), PRE_SHOOT_ONLY)
+                .round(0, all(LtpReq::None))
+                .round(0, all(LtpReq::Reserved(0x9)))
+                .round(0, all(LtpReq::None))
+                .frl_start_after(0),
+            NEVER,
+            &restart,
+            success(RATE),
+        ),
+        (
+            "a lower rate",
+            ready()
+                .round(0, all(LtpReq::RateChange))
+                .round(0, all(LtpReq::None))
+                .frl_start_after(0),
+            NEVER,
+            &default,
+            success(lower),
+        ),
+        (
+            "rates exhausted",
+            ready()
+                .round(0, all(LtpReq::RateChange))
+                .round(0, all(LtpReq::RateChange)),
+            NEVER,
+            &default,
+            Ok(fallback(FallbackReason::RatesExhausted)),
+        ),
+        (
+            "no FLT_ready",
+            SimSink::new(),
+            NEVER,
+            &default,
+            Ok(fallback(FallbackReason::FltReadyTimeout)),
+        ),
+        (
+            "no pass",
+            ready(),
+            NEVER,
+            &default,
+            Ok(fallback(FallbackReason::TrainingTimeout)),
+        ),
+        (
+            "no FRL_start",
+            passing(),
+            NEVER,
+            &default,
+            Ok(fallback(FallbackReason::FrlStartTimeout)),
+        ),
+        (
+            "proceeding without it",
+            passing(),
+            NEVER,
+            &proceed,
+            success(RATE),
+        ),
+        (
+            "no retrain left",
+            passing().round(0, all(LtpReq::None)),
+            NEVER,
+            &no_retrains,
+            Ok(fallback(FallbackReason::RetrainsExhausted)),
+        ),
+        (
+            "FRL_start with a retrain",
+            passing()
+                .round(0, all(LtpReq::None))
+                .frl_start_with_round(1),
+            NEVER,
+            &no_retrains,
+            Ok(fallback(FallbackReason::RetrainsExhausted)),
+        ),
+        (
+            "held under test",
+            ready().source_test(NO_TIMEOUT),
+            NEVER,
+            &default,
+            Ok(TrainingOutcome::NoTimeoutHold { rate: RATE }),
+        ),
+        ("cancelled at entry", SimSink::new(), 0, &default, {
+            Ok(cancelled(CancelPoint::Entry, TmdsExit::Skipped))
+        }),
+        (
+            "cancelled in LTS:2",
+            SimSink::new(),
+            2,
+            &default,
+            stopped(CancelPoint::FltReady),
+        ),
+        (
+            "cancelled before the rate",
+            ready(),
+            2,
+            &default,
+            stopped(CancelPoint::BeforeRate(RATE)),
+        ),
+        (
+            "cancelled in LTS:3",
+            ready(),
+            4,
+            &default,
+            stopped(CancelPoint::Training(RATE)),
+        ),
+        (
+            "cancelled in LTS:P",
+            passing(),
+            3,
+            &default,
+            stopped(CancelPoint::FrlStart(RATE)),
+        ),
+        (
+            "a failure with the flag set",
+            SimSink::new().fail_call(SinkOp::ReadFltReady, 1),
+            2,
+            &default,
+            stopped(CancelPoint::FailedOperation),
+        ),
+        (
+            "a failed read",
+            ready().fail_call(SinkOp::ReadUpdateFlags, 2),
+            NEVER,
+            &default,
+            Err(TrainingError::Scdc {
+                error: (),
+                exit: TmdsExit::Exited,
+            }),
+        ),
+        (
+            "a failed read under test",
+            ready()
+                .source_test(NO_TIMEOUT)
+                .fail_call(SinkOp::ReadUpdateFlags, 2),
+            NEVER,
+            &default,
+            Err(TrainingError::Scdc {
+                error: (),
+                exit: TmdsExit::HeldUnderTest,
+            }),
+        ),
+        (
+            "a failed rewrite of Config_1",
+            ready()
+                .round(0, all(LtpReq::FfeChange))
+                .fail_call(SinkOp::WriteFrlConfig, 2),
+            NEVER,
+            &restart,
+            Err(TrainingError::Scdc {
+                error: (),
+                exit: TmdsExit::Exited,
+            }),
+        ),
+    ];
+    for (name, sink, cancel_at, config, expected) in cases {
+        let (result, events) = one_call(sink, SimPhy::new(), cancel_at, &[RATE, lower], config);
+        assert_eq!(result, expected, "{name}: {events:?}");
+    }
+
+    // LTS:L fails after a fallback, and after a cancel.
+    let exit = || exit_error(true, false);
+    let no_config = || SimSink::new().fail(SinkOp::WriteFrlConfig);
+    let once = TrainingConfig {
+        flt_ready_timeout: Some(Duration::ZERO),
+        ..default
+    };
+    let (result, _) = one_call(no_config(), SimPhy::new(), NEVER, &[RATE], &once);
+    assert_eq!(
+        result,
+        Err(TrainingError::ExitFailed {
+            reason: FallbackReason::FltReadyTimeout,
+            error: exit(),
+        })
+    );
+    let (result, _) = one_call(no_config(), SimPhy::new(), 2, &[RATE], &once);
+    let at = CancelPoint::FailedOperation;
+    assert_eq!(result, Ok(cancelled(at, TmdsExit::Failed(exit()))));
+
+    // A PHY failure, left as it is; and lists the procedure cannot run.
+    let stay = TrainingConfig {
+        exit_to_tmds_on_error: false,
+        ..default
+    };
+    let phy = SimPhy::new().fail(PhyOp::SendLtp);
+    let (result, _) = one_call(ready(), phy, NEVER, &[RATE], &stay);
+    assert_eq!(
+        result,
+        Err(TrainingError::Phy {
+            error: (),
+            exit: TmdsExit::Skipped,
+        })
+    );
+    let (result, _) = one_call(ready(), SimPhy::new(), NEVER, &[], &default);
+    assert_eq!(result, Err(TrainingError::NoRates));
+    let (result, _) = one_call(ready(), SimPhy::new(), NEVER, &[lower, RATE], &default);
+    assert!(matches!(result, Err(TrainingError::InvalidRates { .. })));
+
+    // A cancel that leaves the link, and one whose LTS:L fails.
+    let leave = TrainingConfig {
+        exit_to_tmds_on_cancel: false,
+        ..default
+    };
+    let at = CancelPoint::FltReady;
+    let (result, _) = one_call(ready(), SimPhy::new(), 2, &[RATE], &default);
+    assert!(result.is_ok());
+    let (result, _) = one_call(SimSink::new(), SimPhy::new(), 2, &[RATE], &leave);
+    assert_eq!(result, Ok(cancelled(at, TmdsExit::Skipped)));
+    let (result, _) = one_call(no_config(), SimPhy::new(), 2, &[RATE], &default);
+    assert_eq!(result, Ok(cancelled(at, TmdsExit::Failed(exit()))));
+
+    // Errors in LTS:P and in the rate step, and one whose LTS:L fails too.
+    let scdc = |exit| Err(TrainingError::Scdc { error: (), exit });
+    for op in [SinkOp::ReadUpdateFlags, SinkOp::ReadSourceTestConfig] {
+        let sink = ready().fail_call(op, 1);
+        let (result, _) = one_call(sink, SimPhy::new(), NEVER, &[RATE], &default);
+        assert_eq!(result, scdc(TmdsExit::Exited), "{op:?}");
+    }
+
+    // LTS:P's clear of `FLT_update`: the second, after LTS:2's of `Source_Test_Update`.
+    let sink = passing().fail_call(SinkOp::ClearUpdateFlags, 2);
+    let (result, events) = one_call(sink, SimPhy::new(), NEVER, &[RATE], &default);
+    assert_eq!(result, scdc(TmdsExit::Exited));
+    assert!(
+        events
+            .iter()
+            .any(|kind| matches!(kind, TrainingEventKind::TrainingPassed { .. })),
+        "{events:?}"
+    );
+    let sink = ready().round(0, all(LtpReq::RateChange));
+    let phy = SimPhy::new().fail_call(PhyOp::SendLtp, 2);
+    let (result, _) = one_call(sink, phy, NEVER, &[RATE, lower], &default);
+    assert_eq!(
+        result,
+        Err(TrainingError::Phy {
+            error: (),
+            exit: TmdsExit::Exited,
+        })
+    );
+    let sink = ready().fail_call(SinkOp::ReadUpdateFlags, 2);
+    let phy = SimPhy::new().fail_call(PhyOp::SetFrlRate, 2);
+    let (result, _) = one_call(sink, phy, NEVER, &[RATE], &default);
+    assert_eq!(result, scdc(TmdsExit::Failed(exit_error(false, true))));
+}
+
+#[test]
+fn the_trainer_lends_its_clock() {
+    let clock = SimClock::new();
+    clock.advance(Duration::from_millis(3));
+    let trainer = FrlTrainer::new(SimSink::new(), SimPhy::new(), clock.clone(), clock);
+    assert_eq!(trainer.clock().now(), Timestamp::from_micros(3_000));
+}
