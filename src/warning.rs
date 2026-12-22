@@ -3,7 +3,7 @@
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-use crate::trace::TrainingEvent;
+use crate::trace::TrainingEventKind;
 use crate::training::TrainingOutcome;
 
 /// The most warnings a [`Trained`] holds without the `alloc` feature.
@@ -121,12 +121,12 @@ impl<ScdcErr, PhyErr> Trained<ScdcErr, PhyErr> {
 
     /// Adds the warning `event` gives rise to, if any, merging it with an earlier one of
     /// the same kind.
-    pub(crate) fn observe(&mut self, event: &TrainingEvent) {
-        if let TrainingEvent::FrlStartNotSeen { .. } = event {
+    pub(crate) fn observe(&mut self, event: &TrainingEventKind) {
+        if let TrainingEventKind::FrlStartNotSeen { .. } = event {
             // At most once: it ends the attempt.
             self.push(TrainingWarning::FrlStartNotSeen);
         }
-        if let TrainingEvent::UndefinedLtpRequest {
+        if let TrainingEventKind::UndefinedLtpRequest {
             lane,
             value,
             in_use,
@@ -187,8 +187,8 @@ mod tests {
     use super::*;
     use crate::training::FallbackReason;
 
-    fn undefined(lane: u8, value: u8, in_use: bool) -> TrainingEvent {
-        TrainingEvent::UndefinedLtpRequest {
+    fn undefined(lane: u8, value: u8, in_use: bool) -> TrainingEventKind {
+        TrainingEventKind::UndefinedLtpRequest {
             lane,
             value,
             in_use,
@@ -222,7 +222,7 @@ mod tests {
             reason: FallbackReason::TrainingTimeout,
         });
         trained.observe(&undefined(1, 0x9, true));
-        trained.observe(&TrainingEvent::ExitedToTmds);
+        trained.observe(&TrainingEventKind::ExitedToTmds);
         trained.observe(&undefined(2, 0xA, true));
         trained.observe(&undefined(1, 0xC, true));
         // Lane 3 out of use (a 3-lane rate) is kept apart from lane 3 in use.
@@ -269,7 +269,7 @@ mod tests {
                 trained.observe(&undefined(lane, 0x9, in_use));
             }
         }
-        trained.observe(&TrainingEvent::FrlStartNotSeen {
+        trained.observe(&TrainingEventKind::FrlStartNotSeen {
             polls: 1,
             clock_stalled: false,
         });

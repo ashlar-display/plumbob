@@ -317,7 +317,7 @@ impl ClearableUpdateFlags {
 /// source. Bits 0 and 4 are reserved.
 ///
 /// Mirrors culvert's `SourceTestConfig` field for field; plumbob records all six bits in
-/// [`TrainingEvent::SourceTestConfigRead`](crate::TrainingEvent::SourceTestConfigRead).
+/// [`TrainingEventKind::SourceTestConfigRead`](crate::TrainingEventKind::SourceTestConfigRead).
 /// plumbob acts on `flt_no_timeout`, and passes the three TxFFE bits to the PHY with
 /// every equalization (as [`TxFfeRestrictions`](crate::TxFfeRestrictions), re-sent when a
 /// `Source_Test_Update` seen in LTS:3 or LTS:P changes them). `frl_max` and

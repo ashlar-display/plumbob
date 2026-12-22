@@ -1,13 +1,110 @@
 use display_types::cea861::hdmi_forum::HdmiForumFrl;
+use hdmi_hal::ddc::DdcErrorKind;
+use hdmi_hal::time::Timestamp;
 
+use crate::training::{CancelPoint, FallbackReason, TrainingConfig};
 use crate::types::{FfeLevels, LtpRequests, SourceTestConfig};
 
 #[cfg(feature = "alloc")]
-use crate::training::TrainingConfig;
-#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-/// A single event in a training attempt, in order from LTS:2 to the terminal state.
+/// The most events of the kinds a sink drives (`SourceTestConfigRead`, `LtpRequested`,
+/// `UndefinedLtpRequest`) recorded in one LTS:3 or LTS:P pass. Each is recorded only when
+/// its value changes; those past this number are counted in
+/// [`EventsLeftOut`](TrainingEventKind::EventsLeftOut).
+pub const MAX_SINK_EVENTS_PER_PASS: usize = 16;
+
+/// The most events [`exit_to_tmds`](crate::lts::exit_to_tmds) records: its start, one for
+/// each of LTS:L's five steps that fails, and its result.
+pub const MAX_EXIT_EVENTS: usize = 1 + LTS_L_STEPS + 1;
+
+const LTS_L_STEPS: usize = 5;
+
+/// The most events one call to `train` records, for `rates` rates and `max_retrains`
+/// retrains ([`TrainingConfig::max_retrains`](crate::TrainingConfig::max_retrains)), so a
+/// caller without `alloc` can size a buffer that drops nothing. Saturates at
+/// `usize::MAX`.
+pub const fn max_events(rates: usize, max_retrains: u32) -> usize {
+    let retrains = max_retrains as usize;
+    // Every TxFFE raise (`FfeRaised`), and under `OnFfeChange::Restart` a
+    // `RateConfigured` with it.
+    let raises = 4 * FfeLevels::MAX.value() as usize;
+    // Per rate: `RateConfigured`, `RateLowered` or `RatesExhausted`, and the raises.
+    let per_rate = 2 + 2 * raises;
+    // Per LTS:3 pass: the sink's kinds, `EventsLeftOut`, and `TrainingPassed` or a
+    // timeout.
+    let per_lts_3 = MAX_SINK_EVENTS_PER_PASS + 2;
+    // Per LTS:P pass: as LTS:3, and `FrlStartWithRetrain`.
+    let per_lts_p = MAX_SINK_EVENTS_PER_PASS + 3;
+    // `Started`, LTS:2's source test read and `FLT_ready`, the step that failed, LTS:L's
+    // failed steps and result, and `Ended`.
+    let once = 1 + 2 + 1 + (LTS_L_STEPS + 1) + 1;
+    once.saturating_add(rates.saturating_mul(per_rate))
+        .saturating_add(rates.saturating_add(retrains).saturating_mul(per_lts_3))
+        .saturating_add(retrains.saturating_add(1).saturating_mul(per_lts_p))
+}
+
+/// The rates of a call, as [`Started`](TrainingEventKind::Started) holds them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RateList {
+    /// The first `len` are the rates; the rest are `NotSupported`.
+    rates: [HdmiForumFrl; Self::CAPACITY],
+    len: usize,
+}
+
+impl RateList {
+    /// The most rates a list holds: every FRL rate the four-bit `FRL_Rate` field can
+    /// name.
+    pub const CAPACITY: usize = 15;
+
+    /// Of a list the procedure accepted, which is strictly descending, so it fits.
+    pub(crate) fn new(rates: &[HdmiForumFrl]) -> Self {
+        let mut list = Self {
+            rates: [HdmiForumFrl::NotSupported; Self::CAPACITY],
+            len: 0,
+        };
+        for (slot, &rate) in list.rates.iter_mut().zip(rates) {
+            *slot = rate;
+            list.len += 1;
+        }
+        list
+    }
+
+    /// The rates, in order.
+    pub fn as_slice(&self) -> &[HdmiForumFrl] {
+        &self.rates[..self.len]
+    }
+}
+
+impl core::fmt::Debug for RateList {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+/// One step or decision of a training attempt, stamped from the procedure's clock.
+///
+/// Events carry no error values, only their [`DdcErrorKind`] (SCDC) or the step that failed
+/// (PHY): the values stay in the outcome and the error. So an event is `Copy` with no type
+/// parameters. One call records at most [`max_events`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrainingEvent {
+    /// When it happened.
+    pub at: Timestamp,
+    /// What happened.
+    pub kind: TrainingEventKind,
+}
+
+impl TrainingEvent {
+    /// An event of `kind` at `at`.
+    #[must_use]
+    pub const fn new(at: Timestamp, kind: TrainingEventKind) -> Self {
+        Self { at, kind }
+    }
+}
+
+/// What training did, decided or saw, in order from `Started` to `Ended`.
 ///
 /// Poll counts are the reads made in the wait so far: including the one that saw the event
 /// (`after_polls`), or all those made when its time ran out (`polls`). `clock_stalled` is
@@ -16,7 +113,22 @@ use alloc::vec::Vec;
 /// its time passed.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrainingEvent {
+pub enum TrainingEventKind {
+    /// An attempt started.
+    #[non_exhaustive]
+    Started {
+        /// The configuration in force.
+        config: TrainingConfig,
+        /// The rates to try.
+        rates: RateList,
+    },
+    /// The rate list cannot be trained over: nothing was done, and `Ended` follows with
+    /// no `Started` before.
+    #[non_exhaustive]
+    Refused {
+        /// What is wrong with the list.
+        reason: RefusalReason,
+    },
     /// The sink's `Source_Test_Configuration` was read (LTS:2 or LTS:3).
     #[non_exhaustive]
     SourceTestConfigRead {
@@ -49,7 +161,7 @@ pub enum TrainingEvent {
     /// LTS:3: the sink posted new requests (one event per `FLT_update`, not per poll).
     /// The requests that pass training are recorded as [`TrainingPassed`] instead.
     ///
-    /// [`TrainingPassed`]: TrainingEvent::TrainingPassed
+    /// [`TrainingPassed`]: TrainingEventKind::TrainingPassed
     #[non_exhaustive]
     LtpRequested {
         /// The requests for all four lanes.
@@ -145,6 +257,33 @@ pub enum TrainingEvent {
         /// Whether the clock stopped advancing.
         clock_stalled: bool,
     },
+    /// Events of the kinds a sink drives were left out of the LTS:3 or LTS:P pass that
+    /// just ended, past [`MAX_SINK_EVENTS_PER_PASS`].
+    #[non_exhaustive]
+    EventsLeftOut {
+        /// How many.
+        count: u32,
+    },
+    /// An SCDC step failed.
+    #[non_exhaustive]
+    ScdcStepFailed {
+        /// The step.
+        step: TrainingStep,
+        /// The error's kind; the error itself is in the outcome or the error.
+        kind: DdcErrorKind,
+        /// Whether it ends the attempt; `false` in LTS:L, which attempts every step.
+        ends: bool,
+    },
+    /// A PHY step failed. The error is in the outcome or the error.
+    #[non_exhaustive]
+    PhyStepFailed {
+        /// The step.
+        step: TrainingStep,
+        /// Whether it ends the attempt; `false` in LTS:L, which attempts every step.
+        ends: bool,
+    },
+    /// LTS:L was asked for on its own, through `exit_to_tmds`.
+    ExitStarted,
     /// LTS:L: FRL was turned off at both ends; the sink is back in TMDS.
     ExitedToTmds,
     /// LTS:L: a step failed. Every step was attempted; an end whose steps all succeeded
@@ -156,6 +295,100 @@ pub enum TrainingEvent {
         /// A PHY step (patterns, rate) failed.
         phy: bool,
     },
+    /// The attempt ended. The last event of every call to `train`.
+    #[non_exhaustive]
+    Ended {
+        /// How it ended.
+        end: TrainingEnd,
+        /// What LTS:L did.
+        exit: ExitStatus,
+    },
+}
+
+/// How an attempt ended, without the error values.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrainingEnd {
+    /// The link is ready at this rate.
+    Success(HdmiForumFrl),
+    /// No rate trained.
+    Fallback(FallbackReason),
+    /// Held under `FLT_no_timeout` at this rate.
+    NoTimeoutHold(HdmiForumFrl),
+    /// The cancel flag stopped it.
+    Cancelled(CancelPoint),
+    /// An SCDC step failed; `ScdcStepFailed` says which.
+    ScdcError,
+    /// A PHY step failed; `PhyStepFailed` says which.
+    PhyError,
+    /// The rate list was refused.
+    Refused,
+}
+
+/// What LTS:L did at the end of an attempt, without the error values.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitStatus {
+    /// The end does not call for it: success, a hold, or a refused list.
+    NotRun,
+    /// Turned off by the configuration, or a flag seen at entry.
+    Skipped,
+    /// Not run after an error, because the sink had set `FLT_no_timeout`.
+    HeldUnderTest,
+    /// Every step succeeded.
+    Exited,
+    /// A step failed.
+    #[non_exhaustive]
+    Failed {
+        /// An SCDC step failed.
+        scdc: bool,
+        /// A PHY step failed.
+        phy: bool,
+    },
+}
+
+/// Why a rate list was refused.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalReason {
+    /// The list is empty.
+    NoRates,
+    /// The rate at `index` is `NotSupported` or not lower than the one before it.
+    #[non_exhaustive]
+    InvalidRates {
+        /// Its position.
+        index: usize,
+        /// The rate.
+        rate: HdmiForumFrl,
+    },
+}
+
+/// An I/O step of training, as an event names it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrainingStep {
+    /// Reading `FLT_ready`.
+    ReadFltReady,
+    /// Reading `Update_0`.
+    ReadUpdateFlags,
+    /// Clearing `Update_0` flags.
+    ClearUpdateFlags,
+    /// Reading the per-lane requests.
+    ReadLtpRequests,
+    /// Reading `Source_Test_Configuration`.
+    ReadSourceTestConfig,
+    /// Writing `Config_0`.
+    WriteConfig0,
+    /// Writing `Config_1`.
+    WriteFrlConfig,
+    /// Selecting the PHY's FRL rate.
+    SetFrlRate,
+    /// Driving training patterns.
+    SendLtp,
+    /// Selecting what the lanes send.
+    SetFrlOutput,
+    /// Applying TxFFE levels.
+    AdjustEqualization,
 }
 
 /// The full record of a training attempt: the rates passed in, the configuration in

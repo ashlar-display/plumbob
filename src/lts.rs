@@ -12,12 +12,16 @@
 use core::time::Duration;
 
 use display_types::cea861::hdmi_forum::HdmiForumFrl;
+use hdmi_hal::ddc::DdcError;
 use hdmi_hal::phy::{
     EqParams, FrlOutput, LaneEqParams, LanePatterns, LtpPattern, TxFfeLevel, TxFfeRestrictions,
 };
 use hdmi_hal::time::Timestamp;
 
-use crate::trace::TrainingEvent;
+use crate::trace::{
+    ExitStatus, MAX_SINK_EVENTS_PER_PASS, RateList, RefusalReason, TrainingEnd, TrainingEvent,
+    TrainingEventKind, TrainingStep,
+};
 use crate::training::{
     CancelPoint, ExitError, FallbackReason, FrlStartWait, OnFfeChange, TmdsExit, TrainingConfig,
     TrainingError, TrainingOutcome,
@@ -45,8 +49,8 @@ pub const MAX_READS_WITHOUT_PROGRESS: u32 = 1000;
 // trait needs none.
 #[allow(async_fn_in_trait)]
 pub trait TrainingIo {
-    /// Error type of the SCDC operations.
-    type ScdcError;
+    /// Error type of the SCDC operations, classified by [`DdcError::kind`].
+    type ScdcError: DdcError;
     /// Error type of the PHY operations.
     type PhyError;
 
@@ -87,7 +91,7 @@ pub trait TrainingIo {
 ///
 /// This is the procedure behind [`FrlTrainer::train`](crate::FrlTrainer::train): the same
 /// outcomes, errors and events, with `record` called for each [`TrainingEvent`] as it
-/// occurs. A list the procedure cannot run returns an error without any I/O: an empty one
+/// occurs, at most [`max_events`](crate::max_events) in all. A list the procedure cannot run returns an error without any I/O: an empty one
 /// [`TrainingError::NoRates`], one with `NotSupported` or a rate not strictly lower than
 /// the one before it [`TrainingError::InvalidRates`].
 ///
@@ -116,10 +120,10 @@ pub fn run<Io: TrainingIo, F: FnMut(TrainingEvent)>(
 type Error<Io> = TrainingError<<Io as TrainingIo>::ScdcError, <Io as TrainingIo>::PhyError>;
 type Done<Io> = Trained<<Io as TrainingIo>::ScdcError, <Io as TrainingIo>::PhyError>;
 
-/// An SCDC or PHY error, before LTS:L has run.
+/// An SCDC or PHY error and the step that made it, before LTS:L has run.
 enum Fault<ScdcErr, PhyErr> {
-    Scdc(ScdcErr),
-    Phy(PhyErr),
+    Scdc(TrainingStep, ScdcErr),
+    Phy(TrainingStep, PhyErr),
 }
 
 type Failure<Io> = Fault<<Io as TrainingIo>::ScdcError, <Io as TrainingIo>::PhyError>;
@@ -129,13 +133,16 @@ type Failure<Io> = Fault<<Io as TrainingIo>::ScdcError, <Io as TrainingIo>::PhyE
 /// and clears `FLT_update` if it is set.
 ///
 /// This is [`FrlTrainer::exit_to_tmds`](crate::FrlTrainer::exit_to_tmds), with `record`
-/// called with `ExitedToTmds` or `ExitToTmdsFailed`. Every step is attempted even when
+/// called with `ExitStarted`, each failed step, and `ExitedToTmds` or `ExitToTmdsFailed`:
+/// at most [`MAX_EXIT_EVENTS`](crate::MAX_EXIT_EVENTS). Every step is attempted even when
 /// one fails; on failure, the error has each end's first error.
 pub async fn exit_to_tmds<Io: TrainingIo, F: FnMut(TrainingEvent)>(
     io: &mut Io,
     record: &mut F,
 ) -> Result<(), ExitError<Io::ScdcError, Io::PhyError>> {
-    Machine { io }.exit_to_tmds(record).await
+    let mut machine = Machine { io };
+    machine.emit(record, TrainingEventKind::ExitStarted);
+    machine.exit_to_tmds(record).await
 }
 
 // The flags plumbob clears, one at a time: those it acts on, and no others.
@@ -196,7 +203,7 @@ impl Lanes {
 
     /// Updates each lane from the sink's request for it, recording each TxFFE raise.
     /// Returns whether any TxFFE level changed.
-    fn apply<F: FnMut(TrainingEvent)>(
+    fn apply<F: FnMut(TrainingEventKind)>(
         &mut self,
         requests: LtpRequests,
         no_timeout: bool,
@@ -227,7 +234,7 @@ impl Lanes {
                     if self.levels[lane] < max_level {
                         self.levels[lane] += 1;
                         ffe_changed = true;
-                        record(TrainingEvent::FfeRaised {
+                        record(TrainingEventKind::FfeRaised {
                             // At most 4 lanes and level 7: both fit in a u8.
                             lane: lane as u8,
                             level: self.levels[lane],
@@ -247,7 +254,7 @@ impl Lanes {
 
     /// Records each undefined request (0x9–0xD), on every lane, in use or not, whatever
     /// the round leads to.
-    fn record_undefined<F: FnMut(TrainingEvent)>(&self, requests: LtpRequests, record: &mut F) {
+    fn record_undefined<F: FnMut(TrainingEventKind)>(&self, requests: LtpRequests, record: &mut F) {
         let requests = [
             requests.lane0,
             requests.lane1,
@@ -256,7 +263,7 @@ impl Lanes {
         ];
         for (lane, request) in requests.into_iter().enumerate() {
             if let LtpReq::Reserved(value) = request {
-                record(TrainingEvent::UndefinedLtpRequest {
+                record(TrainingEventKind::UndefinedLtpRequest {
                     // At most 4 lanes: fits in a u8.
                     lane: lane as u8,
                     value,
@@ -371,16 +378,16 @@ impl Attempt {
     /// `reason`, recording `timeout`. Under `FLT_no_timeout` the cap ran out instead: the
     /// test equipment is in control, so the attempt holds the link as it is rather than
     /// leaving FRL on its own timer, as the Xilinx and AMD drivers do.
-    fn timed_out<F: FnMut(TrainingEvent)>(
+    fn timed_out<F: FnMut(TrainingEventKind)>(
         &self,
         polls: u32,
         clock_stalled: bool,
-        timeout: TrainingEvent,
+        timeout: TrainingEventKind,
         reason: FallbackReason,
         record: &mut F,
     ) -> State {
         if self.no_timeout {
-            record(TrainingEvent::NoTimeoutCapReached {
+            record(TrainingEventKind::NoTimeoutCapReached {
                 polls,
                 clock_stalled,
             });
@@ -447,7 +454,9 @@ impl Wait {
     }
 }
 
-/// What one attempt's events pass through on their way to the caller's `record`.
+/// What one attempt's events pass through on their way to the caller's `record`: the
+/// warnings and `FLT_no_timeout` are taken from every one, then the kinds a sink drives are
+/// thinned, so their number is bounded.
 ///
 /// A plain struct read between the attempt's steps, not state shared with a long-lived
 /// closure: a `Cell` shared that way would make the attempt's future not `Send`, so it
@@ -458,16 +467,94 @@ struct Observer<'a, F, ScdcErr, PhyErr> {
     /// The sink's `FLT_no_timeout` as last read, as the states hold it: an error under
     /// test does not take the link out of FRL.
     under_test: bool,
+    /// The values last recorded, so only changes are.
+    source_test: Option<SourceTestConfig>,
+    requests: Option<LtpRequests>,
+    undefined: [Option<u8>; 4],
+    /// The sink-driven events recorded, and left out, in this LTS:3 or LTS:P pass.
+    recorded: usize,
+    left_out: u32,
     record: &'a mut F,
 }
 
 impl<F: FnMut(TrainingEvent), ScdcErr, PhyErr> Observer<'_, F, ScdcErr, PhyErr> {
     fn observe(&mut self, event: TrainingEvent) {
-        if let TrainingEvent::SourceTestConfigRead { config } = event {
-            self.under_test = config.flt_no_timeout;
+        self.trained.observe(&event.kind);
+        match event.kind {
+            TrainingEventKind::SourceTestConfigRead { config } => {
+                self.under_test = config.flt_no_timeout;
+                if self.source_test.replace(config) == Some(config) || !self.admit() {
+                    return;
+                }
+            }
+            TrainingEventKind::LtpRequested { requests } => {
+                if self.requests.replace(requests) == Some(requests) || !self.admit() {
+                    return;
+                }
+            }
+            TrainingEventKind::UndefinedLtpRequest { lane, value, .. } => {
+                let last = self.undefined.get_mut(usize::from(lane));
+                if last.and_then(|last| last.replace(value)) == Some(value) || !self.admit() {
+                    return;
+                }
+            }
+            // Each of these ends a pass.
+            TrainingEventKind::TrainingPassed { .. }
+            | TrainingEventKind::TrainingTimeout { .. }
+            | TrainingEventKind::RateLowered { .. }
+            | TrainingEventKind::RatesExhausted
+            | TrainingEventKind::RetrainRequested
+            | TrainingEventKind::RetrainsExhausted { .. }
+            | TrainingEventKind::FrlStart { .. }
+            | TrainingEventKind::FrlStartTimeout { .. }
+            | TrainingEventKind::FrlStartNotSeen { .. }
+            | TrainingEventKind::NoTimeoutCapReached { .. } => self.end_pass(event.at),
+            _ => {}
         }
-        self.trained.observe(&event);
         (self.record)(event);
+    }
+
+    /// Whether another sink-driven event fits in this pass; counts it either way.
+    fn admit(&mut self) -> bool {
+        if self.recorded < MAX_SINK_EVENTS_PER_PASS {
+            self.recorded += 1;
+            true
+        } else {
+            self.left_out = self.left_out.saturating_add(1);
+            false
+        }
+    }
+
+    /// Says how many events the pass left out, and starts the next one's count.
+    fn end_pass(&mut self, at: Timestamp) {
+        if self.left_out > 0 {
+            let count = self.left_out;
+            (self.record)(TrainingEvent::new(
+                at,
+                TrainingEventKind::EventsLeftOut { count },
+            ));
+        }
+        self.left_out = 0;
+        self.recorded = 0;
+        self.requests = None;
+        self.undefined = [None; 4];
+    }
+}
+
+/// What LTS:L did, as `Ended` says it.
+fn exit_status<ScdcErr, PhyErr>(exit: &TmdsExit<ScdcErr, PhyErr>) -> ExitStatus {
+    match exit {
+        TmdsExit::Exited => ExitStatus::Exited,
+        TmdsExit::Skipped => ExitStatus::Skipped,
+        TmdsExit::HeldUnderTest => ExitStatus::HeldUnderTest,
+        TmdsExit::Failed(error) => exit_failed(error),
+    }
+}
+
+fn exit_failed<ScdcErr, PhyErr>(error: &ExitError<ScdcErr, PhyErr>) -> ExitStatus {
+    ExitStatus::Failed {
+        scdc: error.scdc.is_some(),
+        phy: error.phy.is_some(),
     }
 }
 
@@ -487,15 +574,27 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         record: &mut F,
     ) -> Result<Done<Io>, Error<Io>> {
         if let Some((index, &rate)) = invalid_rate(rates) {
+            self.refuse(RefusalReason::InvalidRates { index, rate }, record);
             return Err(TrainingError::InvalidRates { index, rate });
         }
         let Some((&rate, lower)) = rates.split_first() else {
+            self.refuse(RefusalReason::NoRates, record);
             return Err(TrainingError::NoRates);
         };
+        self.emit(
+            record,
+            TrainingEventKind::Started {
+                config: *config,
+                rates: RateList::new(rates),
+            },
+        );
         // A flag already set means nothing is touched, LTS:L included.
         if self.io.cancelled() {
+            let at = CancelPoint::Entry;
+            let end = TrainingEnd::Cancelled(at);
+            self.end(end, ExitStatus::Skipped, record);
             return Ok(Trained::new(TrainingOutcome::Cancelled {
-                at: CancelPoint::Entry,
+                at,
                 exit: TmdsExit::Skipped,
             }));
         }
@@ -504,16 +603,31 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                 reason: FallbackReason::RatesExhausted,
             }),
             under_test: false,
+            source_test: None,
+            requests: None,
+            undefined: [None; 4],
+            recorded: 0,
+            left_out: 0,
             record,
         };
         // Each call gets a closure of its own, so `observer` can be read between them.
-        let end = self
+        let states = self
             .states(rate, lower, config, &mut |event| observer.observe(event))
             .await;
-        let outcome = match end {
-            Ok(End::Success(achieved_rate)) => TrainingOutcome::Success { achieved_rate },
+        // An error or a cancel can end a pass with no event of its own.
+        observer.end_pass(self.io.now());
+        let (result, end, exit) = match states {
+            Ok(End::Success(achieved_rate)) => (
+                Ok(TrainingOutcome::Success { achieved_rate }),
+                TrainingEnd::Success(achieved_rate),
+                ExitStatus::NotRun,
+            ),
             // Under FLT_no_timeout the test equipment is in control: no LTS:L.
-            Ok(End::Hold(rate)) => TrainingOutcome::NoTimeoutHold { rate },
+            Ok(End::Hold(rate)) => (
+                Ok(TrainingOutcome::NoTimeoutHold { rate }),
+                TrainingEnd::NoTimeoutHold(rate),
+                ExitStatus::NotRun,
+            ),
             // The caller's own request: LTS:L under FLT_no_timeout too, and a failure of
             // it (an unplugged sink) is part of the outcome, not an error.
             Ok(End::Cancelled(at)) => {
@@ -528,18 +642,48 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                         Err(error) => TmdsExit::Failed(error),
                     }
                 };
-                TrainingOutcome::Cancelled { at, exit }
+                let status = exit_status(&exit);
+                (
+                    Ok(TrainingOutcome::Cancelled { at, exit }),
+                    TrainingEnd::Cancelled(at),
+                    status,
+                )
             }
             Ok(End::Fallback(reason)) => {
-                match self
+                let (result, status) = match self
                     .exit_to_tmds(&mut |event| observer.observe(event))
                     .await
                 {
-                    Ok(()) => TrainingOutcome::FallbackRequired { reason },
-                    Err(error) => return Err(TrainingError::ExitFailed { reason, error }),
-                }
+                    Ok(()) => (
+                        Ok(TrainingOutcome::FallbackRequired { reason }),
+                        ExitStatus::Exited,
+                    ),
+                    Err(error) => {
+                        let status = exit_failed(&error);
+                        (Err(TrainingError::ExitFailed { reason, error }), status)
+                    }
+                };
+                (result, TrainingEnd::Fallback(reason), status)
             }
             Err(fault) => {
+                let (failed, end) = match &fault {
+                    Fault::Scdc(step, error) => (
+                        TrainingEventKind::ScdcStepFailed {
+                            step: *step,
+                            kind: error.kind(),
+                            ends: true,
+                        },
+                        TrainingEnd::ScdcError,
+                    ),
+                    Fault::Phy(step, _) => (
+                        TrainingEventKind::PhyStepFailed {
+                            step: *step,
+                            ends: true,
+                        },
+                        TrainingEnd::PhyError,
+                    ),
+                };
+                self.emit(&mut |event| observer.observe(event), failed);
                 let exit = if !config.exit_to_tmds_on_error {
                     TmdsExit::Skipped
                 } else if observer.under_test {
@@ -554,14 +698,34 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                         Err(error) => TmdsExit::Failed(error),
                     }
                 };
-                return Err(match fault {
-                    Fault::Scdc(error) => TrainingError::Scdc { error, exit },
-                    Fault::Phy(error) => TrainingError::Phy { error, exit },
-                });
+                let status = exit_status(&exit);
+                let error = match fault {
+                    Fault::Scdc(_, error) => TrainingError::Scdc { error, exit },
+                    Fault::Phy(_, error) => TrainingError::Phy { error, exit },
+                };
+                (Err(error), end, status)
             }
         };
-        observer.trained.outcome = outcome;
-        Ok(observer.trained)
+        self.end(end, exit, &mut |event| observer.observe(event));
+        let mut trained = observer.trained;
+        result.map(|outcome| {
+            trained.outcome = outcome;
+            trained
+        })
+    }
+
+    /// Records `kind`, stamped with the time now.
+    fn emit<F: FnMut(TrainingEvent)>(&self, record: &mut F, kind: TrainingEventKind) {
+        record(TrainingEvent::new(self.io.now(), kind));
+    }
+
+    fn end<F: FnMut(TrainingEvent)>(&self, end: TrainingEnd, exit: ExitStatus, record: &mut F) {
+        self.emit(record, TrainingEventKind::Ended { end, exit });
+    }
+
+    fn refuse<F: FnMut(TrainingEvent)>(&self, reason: RefusalReason, record: &mut F) {
+        self.emit(record, TrainingEventKind::Refused { reason });
+        self.end(TrainingEnd::Refused, ExitStatus::NotRun, record);
     }
 
     /// LTS:2 → LTS:3 → LTS:P, with LTS:4, from `rate` down through `lower`. Returns the
@@ -597,7 +761,7 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                 State::LowerRate => match rates.next() {
                     Some(next) => self.lower_rate(&mut attempt, next, record).await?,
                     None => {
-                        record(TrainingEvent::RatesExhausted);
+                        self.emit(record, TrainingEventKind::RatesExhausted);
                         State::Fallback(FallbackReason::RatesExhausted)
                     }
                 },
@@ -632,10 +796,14 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                 return Ok(State::Cancelled(CancelPoint::FltReady));
             }
             let sample = wait.sample(self.io.now(), limit);
-            let ready = self.io.read_flt_ready().await.map_err(Fault::Scdc)?;
+            let ready = self
+                .io
+                .read_flt_ready()
+                .await
+                .map_err(|e| Fault::Scdc(TrainingStep::ReadFltReady, e))?;
             polls = polls.saturating_add(1);
             if ready {
-                record(TrainingEvent::FltReady { after_polls: polls });
+                self.emit(record, TrainingEventKind::FltReady { after_polls: polls });
                 return Ok(State::ConfigureRate);
             }
             if sample.last {
@@ -643,12 +811,12 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                 return Ok(attempt.timed_out(
                     polls,
                     clock_stalled,
-                    TrainingEvent::FltReadyTimeout {
+                    TrainingEventKind::FltReadyTimeout {
                         polls,
                         clock_stalled,
                     },
                     FallbackReason::FltReadyTimeout,
-                    record,
+                    &mut |kind| self.emit(record, kind),
                 ));
             }
             self.pause(&wait, limit, config).await;
@@ -671,7 +839,7 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         self.io
             .set_frl_rate(attempt.rate)
             .await
-            .map_err(Fault::Phy)?;
+            .map_err(|e| Fault::Phy(TrainingStep::SetFrlRate, e))?;
         // After the rate change, so a PHY that resets its lanes or leaves a bring-up
         // pattern running still ends up with what the lane model holds.
         self.adjust_equalization(attempt.eq_params()).await?;
@@ -681,7 +849,7 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         self.io
             .write_config_0_defaults()
             .await
-            .map_err(Fault::Scdc)?;
+            .map_err(|e| Fault::Scdc(TrainingStep::WriteConfig0, e))?;
         self.write_rate(attempt.rate, config, record).await
     }
 
@@ -714,14 +882,24 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                 self.adjust_equalization(attempt.eq_params()).await?;
             }
             if flags.flt_update {
-                let requests = self.io.read_ltp_requests().await.map_err(Fault::Scdc)?;
+                let requests = self
+                    .io
+                    .read_ltp_requests()
+                    .await
+                    .map_err(|e| Fault::Scdc(TrainingStep::ReadLtpRequests, e))?;
+                let at = self.io.now();
                 let passed = attempt.lanes.all(requests, LtpReq::None);
                 if !passed {
-                    record(TrainingEvent::LtpRequested { requests });
+                    self.emit(record, TrainingEventKind::LtpRequested { requests });
                 }
-                attempt.lanes.record_undefined(requests, record);
+                attempt.lanes.record_undefined(requests, &mut |kind| {
+                    record(TrainingEvent::new(at, kind));
+                });
                 if passed {
-                    record(TrainingEvent::TrainingPassed { after_polls: polls });
+                    self.emit(
+                        record,
+                        TrainingEventKind::TrainingPassed { after_polls: polls },
+                    );
                     return Ok(State::Pass);
                 }
                 if attempt.lanes.all(requests, LtpReq::RateChange) {
@@ -731,7 +909,9 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                 let ffe_changed =
                     attempt
                         .lanes
-                        .apply(requests, attempt.no_timeout, max_level, record);
+                        .apply(requests, attempt.no_timeout, max_level, &mut |kind| {
+                            record(TrainingEvent::new(at, kind))
+                        });
                 self.send_ltp(attempt.lanes.patterns()).await?;
                 if ffe_changed {
                     self.adjust_equalization(attempt.eq_params()).await?;
@@ -754,12 +934,12 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                 return Ok(attempt.timed_out(
                     polls,
                     clock_stalled,
-                    TrainingEvent::TrainingTimeout {
+                    TrainingEventKind::TrainingTimeout {
                         polls,
                         clock_stalled,
                     },
                     FallbackReason::TrainingTimeout,
-                    record,
+                    &mut |kind| self.emit(record, kind),
                 ));
             }
             let limit = attempt.limit(config, Some(config.ltp_timeout));
@@ -806,42 +986,48 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                 // cannot end the next LTS:P early.
                 if flags.frl_start {
                     self.clear(FRL_START).await?;
-                    record(TrainingEvent::FrlStartWithRetrain);
+                    self.emit(record, TrainingEventKind::FrlStartWithRetrain);
                 }
                 if attempt.retrains >= config.max_retrains {
-                    record(TrainingEvent::RetrainsExhausted {
-                        retrains: attempt.retrains,
-                    });
+                    self.emit(
+                        record,
+                        TrainingEventKind::RetrainsExhausted {
+                            retrains: attempt.retrains,
+                        },
+                    );
                     return Ok(State::Fallback(FallbackReason::RetrainsExhausted));
                 }
                 attempt.retrains += 1;
-                record(TrainingEvent::RetrainRequested);
+                self.emit(record, TrainingEventKind::RetrainRequested);
                 return Ok(State::Train);
             }
             if flags.frl_start {
                 self.clear(FRL_START).await?;
-                record(TrainingEvent::FrlStart { after_polls: polls });
+                self.emit(record, TrainingEventKind::FrlStart { after_polls: polls });
                 return Ok(State::Success);
             }
             let extended = attempt.no_timeout && !was_no_timeout;
             if sample.last && !extended {
                 let clock_stalled = sample.clock_stalled;
                 if !attempt.no_timeout && matches!(config.frl_start, FrlStartWait::Proceed(_)) {
-                    record(TrainingEvent::FrlStartNotSeen {
-                        polls,
-                        clock_stalled,
-                    });
+                    self.emit(
+                        record,
+                        TrainingEventKind::FrlStartNotSeen {
+                            polls,
+                            clock_stalled,
+                        },
+                    );
                     return Ok(State::Success);
                 }
                 return Ok(attempt.timed_out(
                     polls,
                     clock_stalled,
-                    TrainingEvent::FrlStartTimeout {
+                    TrainingEventKind::FrlStartTimeout {
                         polls,
                         clock_stalled,
                     },
                     FallbackReason::FrlStartTimeout,
-                    record,
+                    &mut |kind| self.emit(record, kind),
                 ));
             }
             let limit = attempt.limit(config, config.frl_start.limit());
@@ -858,10 +1044,13 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         record: &mut F,
     ) -> Result<State, Failure<Io>> {
         self.send_ltp(LanePatterns::default()).await?;
-        record(TrainingEvent::RateLowered {
-            from: attempt.rate,
-            to: rate,
-        });
+        self.emit(
+            record,
+            TrainingEventKind::RateLowered {
+                from: attempt.rate,
+                to: rate,
+            },
+        );
 
         attempt.rate = rate;
         attempt.lanes = Lanes::new(rate);
@@ -883,7 +1072,9 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         record: &mut F,
     ) -> Result<(), ExitError<Io::ScdcError, Io::PhyError>> {
         let patterns = self.io.send_ltp(LanePatterns::default()).await;
+        self.phy_exit_step(TrainingStep::SendLtp, &patterns, record);
         let phy_rate = self.io.set_frl_rate(HdmiForumFrl::NotSupported).await;
+        self.phy_exit_step(TrainingStep::SetFrlRate, &phy_rate, record);
         let config = self
             .io
             .write_frl_config(FrlConfig {
@@ -891,22 +1082,67 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                 ffe_levels: FfeLevels::default(),
             })
             .await;
+        self.scdc_exit_step(TrainingStep::WriteFrlConfig, &config, record);
         let flt_update = match self.io.read_update_flags().await {
-            Ok(flags) if flags.flt_update => self.io.clear_update_flags(FLT_UPDATE).await,
+            Ok(flags) if flags.flt_update => {
+                let cleared = self.io.clear_update_flags(FLT_UPDATE).await;
+                self.scdc_exit_step(TrainingStep::ClearUpdateFlags, &cleared, record);
+                cleared
+            }
             Ok(_) => Ok(()),
-            Err(e) => Err(e),
+            Err(e) => {
+                let read = Err(e);
+                self.scdc_exit_step(TrainingStep::ReadUpdateFlags, &read, record);
+                read
+            }
         };
         let phy = patterns.and(phy_rate).err();
         let scdc = config.and(flt_update).err();
         if phy.is_none() && scdc.is_none() {
-            record(TrainingEvent::ExitedToTmds);
+            self.emit(record, TrainingEventKind::ExitedToTmds);
             return Ok(());
         }
-        record(TrainingEvent::ExitToTmdsFailed {
-            scdc: scdc.is_some(),
-            phy: phy.is_some(),
-        });
+        self.emit(
+            record,
+            TrainingEventKind::ExitToTmdsFailed {
+                scdc: scdc.is_some(),
+                phy: phy.is_some(),
+            },
+        );
         Err(ExitError { scdc, phy })
+    }
+
+    fn scdc_exit_step<F: FnMut(TrainingEvent)>(
+        &self,
+        step: TrainingStep,
+        result: &Result<(), Io::ScdcError>,
+        record: &mut F,
+    ) {
+        if let Err(error) = result {
+            let kind = error.kind();
+            self.emit(
+                record,
+                TrainingEventKind::ScdcStepFailed {
+                    step,
+                    kind,
+                    ends: false,
+                },
+            );
+        }
+    }
+
+    fn phy_exit_step<F: FnMut(TrainingEvent)>(
+        &self,
+        step: TrainingStep,
+        result: &Result<(), Io::PhyError>,
+        record: &mut F,
+    ) {
+        if result.is_err() {
+            self.emit(
+                record,
+                TrainingEventKind::PhyStepFailed { step, ends: false },
+            );
+        }
     }
 
     /// Writes `Config_1` with `rate` and the FFE levels limited for it.
@@ -923,8 +1159,11 @@ impl<Io: TrainingIo> Machine<'_, Io> {
                 ffe_levels,
             })
             .await
-            .map_err(Fault::Scdc)?;
-        record(TrainingEvent::RateConfigured { rate, ffe_levels });
+            .map_err(|e| Fault::Scdc(TrainingStep::WriteFrlConfig, e))?;
+        self.emit(
+            record,
+            TrainingEventKind::RateConfigured { rate, ffe_levels },
+        );
         Ok(())
     }
 
@@ -948,7 +1187,7 @@ impl<Io: TrainingIo> Machine<'_, Io> {
             .io
             .read_source_test_config()
             .await
-            .map_err(Fault::Scdc)?;
+            .map_err(|e| Fault::Scdc(TrainingStep::ReadSourceTestConfig, e))?;
         attempt.no_timeout = source_test.flt_no_timeout;
         let restrictions = TxFfeRestrictions::new(
             source_test.txffe_pre_shoot_only,
@@ -957,9 +1196,12 @@ impl<Io: TrainingIo> Machine<'_, Io> {
         );
         let changed = restrictions != attempt.restrictions;
         attempt.restrictions = restrictions;
-        record(TrainingEvent::SourceTestConfigRead {
-            config: source_test,
-        });
+        self.emit(
+            record,
+            TrainingEventKind::SourceTestConfigRead {
+                config: source_test,
+            },
+        );
         if update {
             self.clear(SOURCE_TEST_UPDATE).await?;
         }
@@ -967,25 +1209,37 @@ impl<Io: TrainingIo> Machine<'_, Io> {
     }
 
     async fn read_update_flags(&mut self) -> Result<UpdateFlags, Failure<Io>> {
-        self.io.read_update_flags().await.map_err(Fault::Scdc)
+        self.io
+            .read_update_flags()
+            .await
+            .map_err(|e| Fault::Scdc(TrainingStep::ReadUpdateFlags, e))
     }
 
     async fn clear(&mut self, flags: ClearableUpdateFlags) -> Result<(), Failure<Io>> {
-        self.io.clear_update_flags(flags).await.map_err(Fault::Scdc)
+        self.io
+            .clear_update_flags(flags)
+            .await
+            .map_err(|e| Fault::Scdc(TrainingStep::ClearUpdateFlags, e))
     }
 
     async fn send_ltp(&mut self, patterns: LanePatterns) -> Result<(), Failure<Io>> {
-        self.io.send_ltp(patterns).await.map_err(Fault::Phy)
+        self.io
+            .send_ltp(patterns)
+            .await
+            .map_err(|e| Fault::Phy(TrainingStep::SendLtp, e))
     }
 
     async fn set_frl_output(&mut self, output: FrlOutput) -> Result<(), Failure<Io>> {
-        self.io.set_frl_output(output).await.map_err(Fault::Phy)
+        self.io
+            .set_frl_output(output)
+            .await
+            .map_err(|e| Fault::Phy(TrainingStep::SetFrlOutput, e))
     }
 
     async fn adjust_equalization(&mut self, params: EqParams) -> Result<(), Failure<Io>> {
         self.io
             .adjust_equalization(params)
             .await
-            .map_err(Fault::Phy)
+            .map_err(|e| Fault::Phy(TrainingStep::AdjustEqualization, e))
     }
 }

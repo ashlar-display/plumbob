@@ -9,6 +9,10 @@ use crate::lts::{FLT_UPDATE, FRL_START, Lanes, SOURCE_TEST_UPDATE};
 use crate::types::LtpReq;
 use crate::types::SourceTestConfig;
 use crate::warning::{Trained, TrainingWarning};
+use crate::{
+    DdcErrorKind, ExitStatus, MAX_EXIT_EVENTS, MAX_SINK_EVENTS_PER_PASS, RefusalReason,
+    TrainingEnd, TrainingEvent, TrainingEventKind, TrainingStep, max_events,
+};
 use hdmi_hal::phy::{LtpPattern, TxFfeRestrictions};
 use hdmi_hal::time::Timestamp;
 
@@ -18,6 +22,20 @@ fn reads(n: u32) -> Duration {
 }
 
 type Outcome = TrainingOutcome<(), ()>;
+
+/// What happened between `Started` and `Ended`.
+fn steps(events: &[TrainingEvent]) -> Vec<TrainingEventKind> {
+    events
+        .iter()
+        .map(|event| event.kind)
+        .filter(|kind| {
+            !matches!(
+                kind,
+                TrainingEventKind::Started { .. } | TrainingEventKind::Ended { .. }
+            )
+        })
+        .collect()
+}
 
 const RATE: HdmiForumFrl = HdmiForumFrl::Rate6Gbps4Lanes;
 
@@ -350,8 +368,8 @@ fn the_trace_records_every_source_test_bit() {
     });
     assert!(result.is_ok());
     assert_eq!(
-        events.first(),
-        Some(&TrainingEvent::SourceTestConfigRead { config })
+        steps(&events).first(),
+        Some(&TrainingEventKind::SourceTestConfigRead { config })
     );
 }
 
@@ -1383,7 +1401,7 @@ fn restrictions_are_kept_across_a_retrain() {
         .frl_start_after(0);
     let (outcome, events, _, phy) = train_events(sink);
     assert!(matches!(outcome, TrainingOutcome::Success { .. }));
-    assert!(events.contains(&TrainingEvent::RetrainRequested));
+    assert!(events.contains(&TrainingEventKind::RetrainRequested));
     // Configured, and the raise after the retrain.
     let de_emphasis_only = TxFfeRestrictions::new(false, true, false);
     assert_eq!(restrictions_sent(&phy), [de_emphasis_only; 2]);
@@ -1434,7 +1452,7 @@ fn an_unchanged_restriction_is_not_sent_again() {
 }
 
 /// The events of one attempt, with the PHY's calls.
-fn train_events(sink: SimSink) -> (Outcome, Vec<TrainingEvent>, SimSink, SimPhy) {
+fn train_events(sink: SimSink) -> (Outcome, Vec<TrainingEventKind>, SimSink, SimPhy) {
     let mut trainer = trainer(sink, SimPhy::new());
     let mut events = Vec::new();
     let outcome = trainer
@@ -1442,7 +1460,7 @@ fn train_events(sink: SimSink) -> (Outcome, Vec<TrainingEvent>, SimSink, SimPhy)
         .unwrap()
         .outcome;
     let (sink, phy, ..) = trainer.into_parts();
-    (outcome, events, sink, phy)
+    (outcome, steps(&events), sink, phy)
 }
 
 #[test]
@@ -1494,15 +1512,15 @@ fn a_source_test_update_in_lts_p_is_handled_before_frl_start() {
     assert!(matches!(outcome, TrainingOutcome::Success { .. }));
     let passed = events
         .iter()
-        .position(|e| matches!(e, TrainingEvent::TrainingPassed { .. }));
+        .position(|e| matches!(e, TrainingEventKind::TrainingPassed { .. }));
     let read = events.iter().position(|e| {
-        *e == TrainingEvent::SourceTestConfigRead {
+        *e == TrainingEventKind::SourceTestConfigRead {
             config: PRE_SHOOT_ONLY,
         }
     });
     let start = events
         .iter()
-        .position(|e| matches!(e, TrainingEvent::FrlStart { .. }));
+        .position(|e| matches!(e, TrainingEventKind::FrlStart { .. }));
     assert!(passed < read && read < start, "{events:?}");
     assert_eq!(
         restrictions_sent(&phy).last(),
@@ -2035,11 +2053,18 @@ fn lts_exit_to_tmds_records_its_event() {
     }));
     assert_eq!(result, Err(exit_error(false, true)));
     assert_eq!(
-        events,
-        [TrainingEvent::ExitToTmdsFailed {
-            scdc: false,
-            phy: true
-        }]
+        steps(&events),
+        [
+            TrainingEventKind::ExitStarted,
+            TrainingEventKind::PhyStepFailed {
+                step: TrainingStep::SetFrlRate,
+                ends: false
+            },
+            TrainingEventKind::ExitToTmdsFailed {
+                scdc: false,
+                phy: true
+            }
+        ]
     );
 }
 
@@ -2062,18 +2087,19 @@ fn train_with_events_reports_each_event_as_it_occurs() {
             achieved_rate: RATE
         }
     );
+    let events = steps(&events);
     assert_eq!(
         events[..2],
         [
-            TrainingEvent::SourceTestConfigRead {
+            TrainingEventKind::SourceTestConfigRead {
                 config: SourceTestConfig::default(),
             },
-            TrainingEvent::FltReady { after_polls: 1 },
+            TrainingEventKind::FltReady { after_polls: 1 },
         ]
     );
     assert!(matches!(
         events.last(),
-        Some(TrainingEvent::FrlStart { .. })
+        Some(TrainingEventKind::FrlStart { .. })
     ));
 }
 
@@ -2085,25 +2111,25 @@ fn lts_l_after_an_error_is_recorded() {
         let _ = trainer.train_with_events(&[RATE], &TrainingConfig::default(), &mut |event| {
             events.push(event)
         });
-        events.last().copied()
+        steps(&events).last().copied()
     };
     assert_eq!(
         events(
             full_sink().fail_call(SinkOp::ReadLtpRequests, 1),
             SimPhy::new()
         ),
-        Some(TrainingEvent::ExitedToTmds)
+        Some(TrainingEventKind::ExitedToTmds)
     );
     assert_eq!(
         events(full_sink(), SimPhy::new().fail(PhyOp::SendLtp)),
-        Some(TrainingEvent::ExitToTmdsFailed {
+        Some(TrainingEventKind::ExitToTmdsFailed {
             scdc: false,
             phy: true
         })
     );
     assert_eq!(
         events(full_sink().fail(SinkOp::WriteFrlConfig), SimPhy::new()),
-        Some(TrainingEvent::ExitToTmdsFailed {
+        Some(TrainingEventKind::ExitToTmdsFailed {
             scdc: true,
             phy: false
         })
@@ -2435,14 +2461,22 @@ fn errors_are_reported_at_every_call_site_of_a_source_test_update_and_both_flags
 #[cfg(feature = "alloc")]
 mod traced {
     use super::*;
-    use crate::trace::{TrainingEvent, TrainingTrace};
+    use crate::trace::TrainingTrace;
 
-    fn trace(
-        sink: SimSink,
-        rates: &[HdmiForumFrl],
-        config: &TrainingConfig,
-    ) -> (Outcome, TrainingTrace) {
+    /// A trace with its steps as [`steps`] gives them.
+    struct Steps {
+        rates: Vec<HdmiForumFrl>,
+        config: TrainingConfig,
+        events: Vec<TrainingEventKind>,
+    }
+
+    fn trace(sink: SimSink, rates: &[HdmiForumFrl], config: &TrainingConfig) -> (Outcome, Steps) {
         let (result, trace) = trainer(sink, SimPhy::new()).train_traced(rates, config);
+        let trace = Steps {
+            events: steps(&trace.events),
+            rates: trace.rates,
+            config: trace.config,
+        };
         (result.unwrap().outcome, trace)
     }
 
@@ -2466,23 +2500,23 @@ mod traced {
         assert_eq!(
             trace.events,
             [
-                TrainingEvent::SourceTestConfigRead {
+                TrainingEventKind::SourceTestConfigRead {
                     config: SourceTestConfig::default(),
                 },
-                TrainingEvent::FltReady { after_polls: 3 },
-                TrainingEvent::RateConfigured {
+                TrainingEventKind::FltReady { after_polls: 3 },
+                TrainingEventKind::RateConfigured {
                     rate: R12,
                     ffe_levels: FfeLevels::new(3).unwrap(),
                 },
-                TrainingEvent::LtpRequested {
+                TrainingEventKind::LtpRequested {
                     requests: requests(LtpReq::Lfsr0, LtpReq::Lfsr1, LtpReq::Lfsr2, LtpReq::Lfsr3),
                 },
-                TrainingEvent::LtpRequested {
+                TrainingEventKind::LtpRequested {
                     requests: requests(LtpReq::None, LtpReq::FfeChange, LtpReq::None, LtpReq::None),
                 },
-                TrainingEvent::FfeRaised { lane: 1, level: 1 },
-                TrainingEvent::TrainingPassed { after_polls: 41 },
-                TrainingEvent::FrlStart { after_polls: 6 },
+                TrainingEventKind::FfeRaised { lane: 1, level: 1 },
+                TrainingEventKind::TrainingPassed { after_polls: 41 },
+                TrainingEventKind::FrlStart { after_polls: 6 },
             ]
         );
     }
@@ -2502,27 +2536,27 @@ mod traced {
         assert_eq!(
             trace.events,
             [
-                TrainingEvent::SourceTestConfigRead {
+                TrainingEventKind::SourceTestConfigRead {
                     config: SourceTestConfig::default(),
                 },
-                TrainingEvent::FltReady { after_polls: 2 },
-                TrainingEvent::RateConfigured {
+                TrainingEventKind::FltReady { after_polls: 2 },
+                TrainingEventKind::RateConfigured {
                     rate: R12,
                     ffe_levels: three,
                 },
-                TrainingEvent::LtpRequested {
+                TrainingEventKind::LtpRequested {
                     requests: all(LtpReq::RateChange),
                 },
-                TrainingEvent::RateLowered { from: R12, to: R10 },
-                TrainingEvent::RateConfigured {
+                TrainingEventKind::RateLowered { from: R12, to: R10 },
+                TrainingEventKind::RateConfigured {
                     rate: R10,
                     ffe_levels: three,
                 },
-                TrainingEvent::LtpRequested {
+                TrainingEventKind::LtpRequested {
                     requests: all(LtpReq::Lfsr0),
                 },
-                TrainingEvent::TrainingPassed { after_polls: 12 },
-                TrainingEvent::FrlStart { after_polls: 4 },
+                TrainingEventKind::TrainingPassed { after_polls: 12 },
+                TrainingEventKind::FrlStart { after_polls: 4 },
             ]
         );
     }
@@ -2546,7 +2580,7 @@ mod traced {
                 reason: FallbackReason::TrainingTimeout
             }
         );
-        assert!(trace.events.contains(&TrainingEvent::TrainingTimeout {
+        assert!(trace.events.contains(&TrainingEventKind::TrainingTimeout {
             polls: 8,
             clock_stalled: false
         }));
@@ -2563,14 +2597,14 @@ mod traced {
         let cases = [
             (
                 SimSink::new(),
-                TrainingEvent::FltReadyTimeout {
+                TrainingEventKind::FltReadyTimeout {
                     polls: 4,
                     clock_stalled: false,
                 },
             ),
             (
                 SimSink::new().flt_ready_after(0),
-                TrainingEvent::TrainingTimeout {
+                TrainingEventKind::TrainingTimeout {
                     polls: 5,
                     clock_stalled: false,
                 },
@@ -2579,7 +2613,7 @@ mod traced {
                 SimSink::new()
                     .flt_ready_after(0)
                     .round(0, all(LtpReq::None)),
-                TrainingEvent::FrlStartTimeout {
+                TrainingEventKind::FrlStartTimeout {
                     polls: 6,
                     clock_stalled: false,
                 },
@@ -2589,7 +2623,7 @@ mod traced {
             let (_, trace) = trace(sink, &[RATE], &config);
             assert_eq!(
                 trace.events[trace.events.len() - 2..],
-                [timeout, TrainingEvent::ExitedToTmds]
+                [timeout, TrainingEventKind::ExitedToTmds]
             );
         }
     }
@@ -2603,11 +2637,11 @@ mod traced {
         assert_eq!(
             trace.events[trace.events.len() - 3..],
             [
-                TrainingEvent::LtpRequested {
+                TrainingEventKind::LtpRequested {
                     requests: all(LtpReq::RateChange),
                 },
-                TrainingEvent::RatesExhausted,
-                TrainingEvent::ExitedToTmds,
+                TrainingEventKind::RatesExhausted,
+                TrainingEventKind::ExitedToTmds,
             ]
         );
     }
@@ -2625,18 +2659,18 @@ mod traced {
             .filter(|e| {
                 matches!(
                     e,
-                    TrainingEvent::RetrainRequested
-                        | TrainingEvent::RetrainsExhausted { .. }
-                        | TrainingEvent::ExitedToTmds
+                    TrainingEventKind::RetrainRequested
+                        | TrainingEventKind::RetrainsExhausted { .. }
+                        | TrainingEventKind::ExitedToTmds
                 )
             })
             .collect();
         assert_eq!(
             tail,
             [
-                &TrainingEvent::RetrainRequested,
-                &TrainingEvent::RetrainsExhausted { retrains: 1 },
-                &TrainingEvent::ExitedToTmds,
+                &TrainingEventKind::RetrainRequested,
+                &TrainingEventKind::RetrainsExhausted { retrains: 1 },
+                &TrainingEventKind::ExitedToTmds,
             ]
         );
     }
@@ -2657,7 +2691,8 @@ mod traced {
             .filter(|e| {
                 matches!(
                     e,
-                    TrainingEvent::SourceTestConfigRead { .. } | TrainingEvent::RetrainRequested
+                    TrainingEventKind::SourceTestConfigRead { .. }
+                        | TrainingEventKind::RetrainRequested
                 )
             })
             .collect();
@@ -2666,11 +2701,11 @@ mod traced {
         assert_eq!(
             notable,
             [
-                &TrainingEvent::SourceTestConfigRead {
+                &TrainingEventKind::SourceTestConfigRead {
                     config: SourceTestConfig::default(),
                 },
-                &TrainingEvent::SourceTestConfigRead { config: NO_TIMEOUT },
-                &TrainingEvent::RetrainRequested,
+                &TrainingEventKind::SourceTestConfigRead { config: NO_TIMEOUT },
+                &TrainingEventKind::RetrainRequested,
             ]
         );
     }
@@ -2691,7 +2726,7 @@ mod traced {
         let raised = trace
             .events
             .iter()
-            .filter(|e| matches!(e, TrainingEvent::FfeRaised { .. }))
+            .filter(|e| matches!(e, TrainingEventKind::FfeRaised { .. }))
             .count();
         assert_eq!(raised, 4);
     }
@@ -2716,18 +2751,18 @@ mod traced {
         let undefined: Vec<_> = trace
             .events
             .iter()
-            .filter(|e| matches!(e, TrainingEvent::UndefinedLtpRequest { .. }))
+            .filter(|e| matches!(e, TrainingEventKind::UndefinedLtpRequest { .. }))
             .collect();
         // Lane 3 is not in use at a 3-lane rate, and is recorded as such.
         assert_eq!(
             undefined,
             [
-                &TrainingEvent::UndefinedLtpRequest {
+                &TrainingEventKind::UndefinedLtpRequest {
                     lane: 1,
                     value: 0xC,
                     in_use: true
                 },
-                &TrainingEvent::UndefinedLtpRequest {
+                &TrainingEventKind::UndefinedLtpRequest {
                     lane: 3,
                     value: 0x9,
                     in_use: false
@@ -2750,12 +2785,12 @@ mod traced {
         assert_eq!(outcome, TrainingOutcome::NoTimeoutHold { rate: RATE });
         assert_eq!(
             trace.events.last(),
-            Some(&TrainingEvent::NoTimeoutCapReached {
+            Some(&TrainingEventKind::NoTimeoutCapReached {
                 polls: 3,
                 clock_stalled: false
             })
         );
-        assert!(!trace.events.contains(&TrainingEvent::ExitedToTmds));
+        assert!(!trace.events.contains(&TrainingEventKind::ExitedToTmds));
     }
 
     #[test]
@@ -2764,9 +2799,9 @@ mod traced {
         let at = trace
             .events
             .iter()
-            .position(|e| *e == TrainingEvent::FrlStartWithRetrain)
+            .position(|e| *e == TrainingEventKind::FrlStartWithRetrain)
             .expect("recorded");
-        assert_eq!(trace.events[at + 1], TrainingEvent::RetrainRequested);
+        assert_eq!(trace.events[at + 1], TrainingEventKind::RetrainRequested);
     }
 
     #[test]
@@ -2794,7 +2829,7 @@ mod traced {
         let mut events = Vec::new();
         let _ = trainer(sink(), SimPhy::new())
             .train_with_events(&rates, &config, &mut |event| events.push(event));
-        assert_eq!(events, trace.events);
+        assert_eq!(steps(&events), trace.events);
     }
 
     #[test]
@@ -2814,11 +2849,19 @@ mod traced {
     }
 
     #[test]
-    fn an_empty_rate_list_has_no_events() {
+    fn an_empty_rate_list_traces_only_the_refusal() {
         let (result, trace) =
             trainer(SimSink::new(), SimPhy::new()).train_traced(&[], &TrainingConfig::default());
         assert_eq!(result, Err(TrainingError::NoRates));
-        assert!(trace.events.is_empty());
+        assert_eq!(
+            kinds(&trace.events),
+            [
+                TrainingEventKind::Refused {
+                    reason: RefusalReason::NoRates
+                },
+                ended(TrainingEnd::Refused, ExitStatus::NotRun)
+            ]
+        );
         assert!(trace.rates.is_empty());
     }
 
@@ -2829,12 +2872,21 @@ mod traced {
         let exit = TmdsExit::Failed(exit_error(true, false));
         assert_eq!(result, Err(TrainingError::Scdc { error: (), exit }));
         assert_eq!(trace.rates, [RATE]);
+        let failed = |ends| TrainingEventKind::ScdcStepFailed {
+            step: TrainingStep::ReadUpdateFlags,
+            kind: DdcErrorKind::Other,
+            ends,
+        };
         assert_eq!(
-            trace.events,
-            [TrainingEvent::ExitToTmdsFailed {
-                scdc: true,
-                phy: false
-            }]
+            steps(&trace.events),
+            [
+                failed(true),
+                failed(false),
+                TrainingEventKind::ExitToTmdsFailed {
+                    scdc: true,
+                    phy: false
+                }
+            ]
         );
     }
 
@@ -2849,24 +2901,32 @@ mod traced {
         let exit = TmdsExit::Exited;
         assert_eq!(result, Err(TrainingError::Scdc { error: (), exit }));
         assert_eq!(
-            trace.events,
+            steps(&trace.events),
             [
-                TrainingEvent::SourceTestConfigRead {
+                TrainingEventKind::SourceTestConfigRead {
                     config: SourceTestConfig::default(),
                 },
-                TrainingEvent::FltReady { after_polls: 3 },
-                TrainingEvent::RateConfigured {
+                TrainingEventKind::FltReady { after_polls: 3 },
+                TrainingEventKind::RateConfigured {
                     rate: RATE,
                     ffe_levels: FfeLevels::new(3).unwrap()
                 },
-                TrainingEvent::ExitedToTmds,
+                TrainingEventKind::ScdcStepFailed {
+                    step: TrainingStep::ReadLtpRequests,
+                    kind: DdcErrorKind::Other,
+                    ends: true
+                },
+                TrainingEventKind::ExitedToTmds,
             ]
         );
     }
 
     #[test]
     fn training_trace_new_sets_fields() {
-        let events = Vec::from([TrainingEvent::ExitedToTmds]);
+        let events = Vec::from([TrainingEvent::new(
+            Timestamp::default(),
+            TrainingEventKind::ExitedToTmds,
+        )]);
         let trace =
             TrainingTrace::new(Vec::from([RATE]), TrainingConfig::default(), events.clone());
         assert_eq!(trace.rates, [RATE]);
@@ -2887,11 +2947,12 @@ fn the_training_future_stays_within_its_size_budget() {
     // under test, and by 16 for the tester's TxFFE restrictions (held for the attempt and
     // re-sent to the PHY when a `Source_Test_Update` changes them in LTS:3), and by 24 for
     // handling `Source_Test_Update` in LTS:P as well (and in LTS:3 without `FLT_update`),
-    // and by 16 (`alloc`) or 24 for the timed wait each state holds across its reads.
+    // and by 16 (`alloc`) or 24 for the timed wait each state holds across its reads,
+    // and by 40 for what bounds the events: the values last recorded and the counts.
     #[cfg(feature = "alloc")]
-    const BUDGET: usize = 448;
+    const BUDGET: usize = 488;
     #[cfg(not(feature = "alloc"))]
-    const BUDGET: usize = 480;
+    const BUDGET: usize = 520;
     let (mut scdc, mut phy) = (SimSink::new(), SimPhy::new());
     let clock = SimClock::new();
     let mut delay = clock.clone();
@@ -3048,19 +3109,19 @@ fn train_on(
     sink: SimSink,
     clock: SimClock,
     config: &TrainingConfig,
-) -> (Trained<(), ()>, Vec<TrainingEvent>, SimSink, SimPhy) {
+) -> (Trained<(), ()>, Vec<TrainingEventKind>, SimSink, SimPhy) {
     let mut trainer = FrlTrainer::new(sink, SimPhy::new(), clock.clone(), clock);
     let mut events = Vec::new();
     let trained = trainer
         .train_with_events(&[RATE], config, &mut |event| events.push(event))
         .unwrap();
     let (sink, phy, ..) = trainer.into_parts();
-    (trained, events, sink, phy)
+    (trained, steps(&events), sink, phy)
 }
 
-fn flt_ready_polls(events: &[TrainingEvent]) -> Option<(u32, bool)> {
+fn flt_ready_polls(events: &[TrainingEventKind]) -> Option<(u32, bool)> {
     events.iter().find_map(|event| match *event {
-        TrainingEvent::FltReadyTimeout {
+        TrainingEventKind::FltReadyTimeout {
             polls,
             clock_stalled,
         } => Some((polls, clock_stalled)),
@@ -3163,7 +3224,7 @@ fn proceed_succeeds_without_frl_start_and_warns() {
     assert_eq!(trained.warnings(), [TrainingWarning::FrlStartNotSeen]);
     assert_eq!(
         events.last(),
-        Some(&TrainingEvent::FrlStartNotSeen {
+        Some(&TrainingEventKind::FrlStartNotSeen {
             polls: 3,
             clock_stalled: false
         })
@@ -3445,4 +3506,252 @@ fn a_failed_lts_l_after_a_cancel_is_an_outcome_not_an_error() {
     let exit = TmdsExit::Failed(exit_error(true, false));
     assert_eq!(outcome, cancelled(CancelPoint::FltReady, exit));
     assert_eq!(phy_rates(&phy), [HdmiForumFrl::NotSupported]);
+}
+
+// --- Events
+
+/// Every event of one call, and the clock it ran on.
+fn events_of(
+    sink: SimSink,
+    phy: SimPhy,
+    rates: &[HdmiForumFrl],
+    config: &TrainingConfig,
+) -> Vec<TrainingEvent> {
+    let mut events = Vec::new();
+    let _ = trainer(sink, phy).train_with_events(rates, config, &mut |event| events.push(event));
+    events
+}
+
+fn kinds(events: &[TrainingEvent]) -> Vec<TrainingEventKind> {
+    events.iter().map(|event| event.kind).collect()
+}
+
+fn ended(end: TrainingEnd, exit: ExitStatus) -> TrainingEventKind {
+    TrainingEventKind::Ended { end, exit }
+}
+
+#[test]
+fn an_attempt_starts_and_ends_and_is_stamped() {
+    let config = TrainingConfig::default();
+    let sink = SimSink::new()
+        .flt_ready_after(2)
+        .round(0, all(LtpReq::None))
+        .frl_start_after(0);
+    let events = events_of(sink, SimPhy::new(), &[RATE], &config);
+    let TrainingEventKind::Started {
+        config: started,
+        rates,
+    } = events[0].kind
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!((started, rates.as_slice()), (config, &[RATE][..]));
+    assert_eq!(
+        events.last().map(|event| event.kind),
+        Some(ended(TrainingEnd::Success(RATE), ExitStatus::NotRun))
+    );
+    // FLT_ready asserts on the third read, two intervals in.
+    let ready = events
+        .iter()
+        .find(|event| matches!(event.kind, TrainingEventKind::FltReady { .. }))
+        .unwrap();
+    assert_eq!(ready.at, Timestamp::from_micros(4_000));
+    assert!(events.is_sorted_by_key(|event| event.at));
+}
+
+#[test]
+fn a_refused_list_records_the_refusal_and_the_end() {
+    let config = TrainingConfig::default();
+    let rates = [RATE, RATE];
+    for (rates, reason) in [
+        (&[][..], RefusalReason::NoRates),
+        (
+            &rates[..],
+            RefusalReason::InvalidRates {
+                index: 1,
+                rate: RATE,
+            },
+        ),
+    ] {
+        let events = events_of(SimSink::new(), SimPhy::new(), rates, &config);
+        assert_eq!(
+            kinds(&events),
+            [
+                TrainingEventKind::Refused { reason },
+                ended(TrainingEnd::Refused, ExitStatus::NotRun)
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_fallback_and_a_cancel_say_what_lts_l_did() {
+    let config = TrainingConfig::default();
+    let events = events_of(SimSink::new(), SimPhy::new(), &[RATE], &config);
+    assert_eq!(
+        events.last().map(|event| event.kind),
+        Some(ended(
+            TrainingEnd::Fallback(FallbackReason::FltReadyTimeout),
+            ExitStatus::Exited
+        ))
+    );
+
+    let flag = AtomicBool::new(true);
+    let mut events = Vec::new();
+    trainer(SimSink::new(), SimPhy::new())
+        .with_cancel(&flag)
+        .train_with_events(&[RATE], &config, &mut |event| events.push(event))
+        .unwrap();
+    assert_eq!(
+        kinds(&events)[1..],
+        [ended(
+            TrainingEnd::Cancelled(CancelPoint::Entry),
+            ExitStatus::Skipped
+        )]
+    );
+}
+
+#[test]
+fn a_failed_step_is_named_with_its_kind() {
+    let config = TrainingConfig::default();
+    let sink = full_sink().fail_call(SinkOp::ReadLtpRequests, 1);
+    let events = kinds(&events_of(sink, SimPhy::new(), &[RATE], &config));
+    assert!(events.contains(&TrainingEventKind::ScdcStepFailed {
+        step: TrainingStep::ReadLtpRequests,
+        kind: DdcErrorKind::Other,
+        ends: true
+    }));
+    assert_eq!(
+        events.last(),
+        Some(&ended(TrainingEnd::ScdcError, ExitStatus::Exited))
+    );
+
+    let phy = SimPhy::new().fail(PhyOp::SendLtp);
+    let events = kinds(&events_of(full_sink(), phy, &[RATE], &config));
+    // The attempt's step, then LTS:L's, which goes on.
+    for ends in [true, false] {
+        assert!(events.contains(&TrainingEventKind::PhyStepFailed {
+            step: TrainingStep::SendLtp,
+            ends
+        }));
+    }
+    assert_eq!(
+        events.last(),
+        Some(&ended(
+            TrainingEnd::PhyError,
+            ExitStatus::Failed {
+                scdc: false,
+                phy: true
+            }
+        ))
+    );
+}
+
+fn requested(events: &[TrainingEvent]) -> usize {
+    kinds(events)
+        .iter()
+        .filter(|kind| matches!(kind, TrainingEventKind::LtpRequested { .. }))
+        .count()
+}
+
+#[test]
+fn a_repeated_request_is_recorded_once_and_every_time_in_the_warnings() {
+    let value = LtpReq::Reserved(0x9);
+    let sink = SimSink::new()
+        .flt_ready_after(0)
+        .round(0, all(value))
+        .round(0, all(value))
+        .round(0, all(value))
+        .round(0, all(LtpReq::None))
+        .frl_start_after(0);
+    let mut events = Vec::new();
+    let trained = trainer(sink, SimPhy::new())
+        .train_with_events(&[RATE], &TrainingConfig::default(), &mut |event| {
+            events.push(event)
+        })
+        .unwrap();
+    assert_eq!(requested(&events), 1);
+    let undefined = kinds(&events)
+        .iter()
+        .filter(|kind| matches!(kind, TrainingEventKind::UndefinedLtpRequest { .. }))
+        .count();
+    assert_eq!(undefined, 4);
+    assert!(matches!(
+        trained.warnings()[0],
+        TrainingWarning::UndefinedLtpRequest { count: 3, .. }
+    ));
+}
+
+#[test]
+fn a_sink_that_keeps_changing_its_requests_is_counted_past_the_limit() {
+    let extra = 5;
+    let mut sink = SimSink::new().flt_ready_after(0);
+    for i in 0..MAX_SINK_EVENTS_PER_PASS + extra {
+        let req = if i % 2 == 0 {
+            LtpReq::Lfsr0
+        } else {
+            LtpReq::Lfsr1
+        };
+        sink = sink.round(0, all(req));
+    }
+    let config = TrainingConfig::default();
+    let events = events_of(
+        sink.round(0, all(LtpReq::None)).frl_start_after(0),
+        SimPhy::new(),
+        &[RATE],
+        &config,
+    );
+    // LTS:2's source test read takes one place of the first pass.
+    assert_eq!(requested(&events), MAX_SINK_EVENTS_PER_PASS - 1);
+    let kinds = kinds(&events);
+    let left_out = kinds
+        .iter()
+        .position(|kind| {
+            *kind
+                == TrainingEventKind::EventsLeftOut {
+                    count: extra as u32 + 1,
+                }
+        })
+        .unwrap();
+    assert!(matches!(
+        kinds[left_out + 1],
+        TrainingEventKind::TrainingPassed { .. }
+    ));
+}
+
+#[test]
+fn no_attempt_passes_the_published_bounds() {
+    // A sink that asks for every raise, alternates, and retrains; then a PHY whose LTS:L
+    // steps fail.
+    let config = TrainingConfig {
+        on_ffe_change: OnFfeChange::Restart,
+        ..TrainingConfig::default()
+    };
+    let mut sink = SimSink::new().flt_ready_after(0);
+    for i in 0..40 {
+        let req = if i % 2 == 0 {
+            LtpReq::FfeChange
+        } else {
+            LtpReq::Reserved(0x9)
+        };
+        sink = sink.round(0, all(req));
+    }
+    let sink = sink.round(0, all(LtpReq::None)).frl_start_after(0);
+    let events = events_of(sink, SimPhy::new(), &[RATE], &config);
+    assert!(events.len() <= max_events(1, config.max_retrains));
+    let events = events_of(
+        both_flags_sink(),
+        SimPhy::new().fail(PhyOp::SendLtp),
+        &[RATE],
+        &config,
+    );
+    assert!(events.len() <= max_events(1, config.max_retrains));
+
+    let mut exit = Vec::new();
+    let sink = SimSink::new().fail(SinkOp::WriteFrlConfig);
+    let phy = SimPhy::new().fail(PhyOp::SetFrlRate);
+    let _ = trainer(sink, phy).exit_to_tmds_with_events(&mut |event| exit.push(event));
+    assert!(exit.len() <= MAX_EXIT_EVENTS);
+    assert_eq!(exit[0].kind, TrainingEventKind::ExitStarted);
+    assert_eq!(max_events(usize::MAX, u32::MAX), usize::MAX);
 }

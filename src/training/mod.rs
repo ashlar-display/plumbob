@@ -411,6 +411,22 @@ impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay, X: Cancel> FrlTrainer<C, P, K
         block_on(lts::exit_to_tmds(&mut io, &mut |_| {}))
     }
 
+    /// Like [`exit_to_tmds`](Self::exit_to_tmds), calling `record` with each event: at most
+    /// [`MAX_EXIT_EVENTS`](crate::MAX_EXIT_EVENTS).
+    pub fn exit_to_tmds_with_events<F: FnMut(TrainingEvent)>(
+        &mut self,
+        record: &mut F,
+    ) -> Result<(), ExitError<C::Error, P::Error>> {
+        let mut io = SyncIo {
+            scdc: &mut self.scdc,
+            phy: &mut self.phy,
+            clock: &self.clock,
+            delay: &mut self.delay,
+            cancel: &self.cancel,
+        };
+        block_on(lts::exit_to_tmds(&mut io, record))
+    }
+
     /// Trains at a single rate: `train(&[rate], config)`.
     pub fn train_at_rate(
         &mut self,

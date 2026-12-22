@@ -40,6 +40,9 @@ use plumbob::{
 struct MyScdcClient { /* I²C / DDC transport */ }
 # #[derive(Debug)]
 # struct MyError;
+# impl plumbob::DdcError for MyError {
+#     fn kind(&self) -> plumbob::DdcErrorKind { plumbob::DdcErrorKind::Other }
+# }
 
 impl ScdcClient for MyScdcClient {
     type Error = MyError;
@@ -231,7 +234,7 @@ Without an allocator, `train_with_events` delivers the same events as they occur
 callback; the caller decides what to keep:
 
 ```rust
-# use plumbob::TrainingEvent;
+# use plumbob::TrainingEventKind;
 # fn example<S: plumbob::ScdcClient, P: plumbob::FrlPhy>(
 #     trainer: &mut plumbob::FrlTrainer<S, P, impl plumbob::Clock, impl plumbob::Delay>,
 #     rates: [plumbob::HdmiForumFrl; 3],
@@ -239,7 +242,7 @@ callback; the caller decides what to keep:
 # ) -> Result<(), plumbob::TrainingError<S::Error, P::Error>> {
 let mut timeouts = 0;
 let trained = trainer.train_with_events(&rates, &config, &mut |event| {
-    if matches!(event, TrainingEvent::TrainingTimeout { .. }) {
+    if matches!(event.kind, TrainingEventKind::TrainingTimeout { .. }) {
         timeouts += 1;
     }
 })?;
