@@ -3,21 +3,22 @@
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-use crate::trace::TrainingEvent;
+use crate::trace::TrainingEventKind;
 use crate::training::TrainingOutcome;
 
 /// The most warnings a [`Trained`] holds without the `alloc` feature.
 ///
 /// Repeats of a warning are merged (see [`TrainingWarning`]), so an attempt produces at
-/// most five, and none are dropped.
-pub const MAX_WARNINGS: usize = 5;
+/// most six, and none are dropped.
+pub const MAX_WARNINGS: usize = 6;
 
 /// A non-fatal anomaly seen during a training attempt.
 ///
 /// Warnings do not change the outcome: the attempt went on as the procedure says. They
 /// report sink behaviour a caller may want to know about, without reading the trace.
 /// Repeats are merged, so a sink that posts the same anomaly on every round produces one
-/// warning with a count; the trace has each occurrence.
+/// warning with a count of them all; the events record only changes, up to a limit per pass
+/// ([`MAX_SINK_EVENTS_PER_PASS`](crate::MAX_SINK_EVENTS_PER_PASS)).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrainingWarning {
@@ -35,6 +36,9 @@ pub enum TrainingWarning {
         /// request there is not acted on whatever its value.
         in_use: bool,
     },
+    /// The sink did not set `FRL_start`, and the attempt succeeded without it, under
+    /// [`FrlStartWait::Proceed`](crate::FrlStartWait::Proceed).
+    FrlStartNotSeen,
 }
 
 /// The outcome of a training attempt, with the warnings it produced.
@@ -49,9 +53,9 @@ pub enum TrainingWarning {
 /// happened.
 #[non_exhaustive]
 #[derive(Clone)]
-pub struct Trained {
+pub struct Trained<ScdcErr, PhyErr> {
     /// The outcome.
-    pub outcome: TrainingOutcome,
+    pub outcome: TrainingOutcome<ScdcErr, PhyErr>,
     #[cfg(feature = "alloc")]
     warnings: Vec<TrainingWarning>,
     /// Inline storage: the first `len` slots hold the warnings, the rest [`UNUSED`].
@@ -61,7 +65,8 @@ pub struct Trained {
     len: usize,
 }
 
-/// Fills the inline slots not in use. A real warning has a count of at least 1.
+/// Fills the inline slots not in use. A real undefined-request warning has a count of at
+/// least 1.
 #[cfg(not(feature = "alloc"))]
 const UNUSED: TrainingWarning = TrainingWarning::UndefinedLtpRequest {
     lane: 0,
@@ -70,8 +75,8 @@ const UNUSED: TrainingWarning = TrainingWarning::UndefinedLtpRequest {
     in_use: false,
 };
 
-impl Trained {
-    pub(crate) fn new(outcome: TrainingOutcome) -> Self {
+impl<ScdcErr, PhyErr> Trained<ScdcErr, PhyErr> {
+    pub(crate) fn new(outcome: TrainingOutcome<ScdcErr, PhyErr>) -> Self {
         Self {
             outcome,
             #[cfg(feature = "alloc")]
@@ -117,8 +122,12 @@ impl Trained {
 
     /// Adds the warning `event` gives rise to, if any, merging it with an earlier one of
     /// the same kind.
-    pub(crate) fn observe(&mut self, event: &TrainingEvent) {
-        if let TrainingEvent::UndefinedLtpRequest {
+    pub(crate) fn observe(&mut self, event: &TrainingEventKind) {
+        if let TrainingEventKind::FrlStartNotSeen { .. } = event {
+            // At most once: it ends the attempt.
+            self.push(TrainingWarning::FrlStartNotSeen);
+        }
+        if let TrainingEventKind::UndefinedLtpRequest {
             lane,
             value,
             in_use,
@@ -155,7 +164,9 @@ impl Trained {
 
 // By hand, so that every build compares and prints the outcome and the warnings in use,
 // never the unused inline slots.
-impl core::fmt::Debug for Trained {
+impl<ScdcErr: core::fmt::Debug, PhyErr: core::fmt::Debug> core::fmt::Debug
+    for Trained<ScdcErr, PhyErr>
+{
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Trained")
             .field("outcome", &self.outcome)
@@ -164,21 +175,21 @@ impl core::fmt::Debug for Trained {
     }
 }
 
-impl PartialEq for Trained {
+impl<ScdcErr: PartialEq, PhyErr: PartialEq> PartialEq for Trained<ScdcErr, PhyErr> {
     fn eq(&self, other: &Self) -> bool {
         self.outcome == other.outcome && self.warnings() == other.warnings()
     }
 }
 
-impl Eq for Trained {}
+impl<ScdcErr: Eq, PhyErr: Eq> Eq for Trained<ScdcErr, PhyErr> {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::training::FallbackReason;
 
-    fn undefined(lane: u8, value: u8, in_use: bool) -> TrainingEvent {
-        TrainingEvent::UndefinedLtpRequest {
+    fn undefined(lane: u8, value: u8, in_use: bool) -> TrainingEventKind {
+        TrainingEventKind::UndefinedLtpRequest {
             lane,
             value,
             in_use,
@@ -187,12 +198,17 @@ mod tests {
 
     #[test]
     fn the_repeat_count_saturates() {
-        let mut trained = Trained::new(TrainingOutcome::FallbackRequired {
+        let mut trained = Trained::<(), ()>::new(TrainingOutcome::FallbackRequired {
             reason: FallbackReason::TrainingTimeout,
         });
         trained.observe(&undefined(0, 0x9, true));
-        let TrainingWarning::UndefinedLtpRequest { count, .. } = &mut trained.warnings_mut()[0];
-        *count = u32::MAX;
+        // A second kind, for the loop to pass over.
+        trained.observe(&TrainingEventKind::FrlStartNotSeen { polls: 1 });
+        for warning in trained.warnings_mut() {
+            if let TrainingWarning::UndefinedLtpRequest { count, .. } = warning {
+                *count = u32::MAX;
+            }
+        }
         trained.observe(&undefined(0, 0x9, true));
         assert!(matches!(
             trained.iter_warnings().next(),
@@ -205,11 +221,11 @@ mod tests {
 
     #[test]
     fn repeats_on_a_lane_are_merged_with_the_last_value() {
-        let mut trained = Trained::new(TrainingOutcome::FallbackRequired {
+        let mut trained = Trained::<(), ()>::new(TrainingOutcome::FallbackRequired {
             reason: FallbackReason::TrainingTimeout,
         });
         trained.observe(&undefined(1, 0x9, true));
-        trained.observe(&TrainingEvent::ExitedToTmds);
+        trained.observe(&TrainingEventKind::ExitedToTmds);
         trained.observe(&undefined(2, 0xA, true));
         trained.observe(&undefined(1, 0xC, true));
         // Lane 3 out of use (a 3-lane rate) is kept apart from lane 3 in use.
@@ -246,8 +262,9 @@ mod tests {
 
     #[test]
     fn every_distinct_warning_fits() {
-        // Lanes 0–2 are always in use; lane 3 can be either: five warnings at most.
-        let mut trained = Trained::new(TrainingOutcome::FallbackRequired {
+        // Lanes 0–2 are always in use; lane 3 can be either: five undefined-request
+        // warnings at most, and `FrlStartNotSeen`.
+        let mut trained = Trained::<(), ()>::new(TrainingOutcome::FallbackRequired {
             reason: FallbackReason::TrainingTimeout,
         });
         for (lane, in_use) in [(0, true), (1, true), (2, true), (3, true), (3, false)] {
@@ -255,11 +272,12 @@ mod tests {
                 trained.observe(&undefined(lane, 0x9, in_use));
             }
         }
-        assert_eq!(trained.iter_warnings().count(), 5);
-        const { assert!(5 <= MAX_WARNINGS) };
+        trained.observe(&TrainingEventKind::FrlStartNotSeen { polls: 1 });
+        assert_eq!(trained.iter_warnings().count(), 6);
+        const { assert!(6 <= MAX_WARNINGS) };
     }
 
-    fn timed_out() -> Trained {
+    fn timed_out() -> Trained<(), ()> {
         Trained::new(TrainingOutcome::FallbackRequired {
             reason: FallbackReason::TrainingTimeout,
         })
@@ -283,7 +301,7 @@ mod tests {
         assert_ne!(a, b);
         b.observe(&undefined(1, 0x9, true));
         assert_eq!(a, b);
-        let c = Trained::new(TrainingOutcome::FallbackRequired {
+        let c = Trained::<(), ()>::new(TrainingOutcome::FallbackRequired {
             reason: FallbackReason::RatesExhausted,
         });
         assert_ne!(timed_out(), c);

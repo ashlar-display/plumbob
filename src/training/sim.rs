@@ -6,18 +6,74 @@
 
 extern crate std;
 
-use std::cell::RefCell;
+use core::time::Duration;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::vec::Vec;
 
 use display_types::cea861::hdmi_forum::HdmiForumFrl;
 use hdmi_hal::phy::{EqParams, FrlOutput, FrlPhy, LanePatterns};
+use hdmi_hal::time::{Clock, Delay, Timestamp};
 
 use crate::scdc::ScdcClient;
 use crate::types::{
     ClearableUpdateFlags, FrlConfig, LtpReq, LtpRequests, SourceTestConfig, UpdateFlags,
 };
+
+/// A simulated clock and delay: only a delay advances it. Clones share the time, so one
+/// can be the trainer's clock and another its delay.
+#[derive(Debug, Clone, Default)]
+pub struct SimClock {
+    micros: Rc<Cell<u64>>,
+    /// Every delay asked for, in order.
+    delays: Rc<RefCell<Vec<Duration>>>,
+    /// A delay returns without advancing the time.
+    frozen: bool,
+}
+
+impl SimClock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A clock that never advances.
+    pub fn frozen() -> Self {
+        Self {
+            frozen: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        Duration::from_micros(self.micros.get())
+    }
+
+    pub fn delays(&self) -> Vec<Duration> {
+        self.delays.borrow().clone()
+    }
+
+    /// Moves the time on without a delay, as a slow bus operation does.
+    pub fn advance(&self, duration: Duration) {
+        self.micros
+            .set(self.micros.get() + duration.as_micros() as u64);
+    }
+}
+
+impl Clock for SimClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_micros(self.micros.get())
+    }
+}
+
+impl Delay for SimClock {
+    fn delay(&mut self, duration: Duration) {
+        self.delays.borrow_mut().push(duration);
+        if !self.frozen {
+            self.advance(duration);
+        }
+    }
+}
 
 /// The same request on all four lanes.
 pub fn all(req: LtpReq) -> LtpRequests {
