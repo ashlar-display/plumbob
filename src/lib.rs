@@ -31,22 +31,33 @@ mod warning;
 
 pub use scdc::ScdcClient;
 pub use training::{
-    ExitError, FallbackReason, FrlTrainer, TmdsExit, TrainingConfig, TrainingError, TrainingOutcome,
+    CancelPoint, ExitError, FallbackReason, FrlStartWait, FrlTrainer, OnFfeChange, TmdsExit,
+    TrainingConfig, TrainingError, TrainingOutcome,
 };
 pub use types::{
     ClearableUpdateFlags, FfeLevels, FrlConfig, LtpReq, LtpRequests, SourceTestConfig, UpdateFlags,
 };
 
-pub use trace::TrainingEvent;
+/// The SCDC error classification the events carry, re-exported from `hdmi-hal`.
+pub use hdmi_hal::ddc::{DdcError, DdcErrorKind};
+pub use trace::{
+    ExitStatus, MAX_EXIT_EVENTS, MAX_SINK_EVENTS_PER_PASS, MAX_SOURCE_TEST_EVENTS_PER_PASS,
+    RateList, RefusalReason, TrainingEnd, TrainingEvent, TrainingEventKind, TrainingStep,
+    max_events,
+};
 
 /// The FRL rate and the PHY interface `FrlTrainer` drives, re-exported from `display-types`
 /// and `hdmi-hal` so that callers and PHY implementations use the same versions plumbob
 /// does without depending on those crates themselves.
 pub use display_types::cea861::hdmi_forum::HdmiForumFrl;
+/// The cancel flag `FrlTrainer` reads, re-exported from `hdmi-hal`.
+pub use hdmi_hal::cancel::{Cancel, NoCancel};
 pub use hdmi_hal::phy::{
     EqParams, FrlOutput, FrlPhy, LaneEqParams, LanePatterns, LtpPattern, TxFfeLevel,
     TxFfeRestrictions,
 };
+/// The clock and delay `FrlTrainer` waits on, re-exported from `hdmi-hal`.
+pub use hdmi_hal::time::{Clock, Delay, Timestamp};
 #[cfg(feature = "alloc")]
 pub use trace::TrainingTrace;
 pub use warning::{MAX_WARNINGS, Trained, TrainingWarning};

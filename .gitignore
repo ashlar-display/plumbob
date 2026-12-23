@@ -1,3 +1,4 @@
 /target
 /examples/simulate/target
 /.idea
+/mutants.out*

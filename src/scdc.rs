@@ -22,29 +22,14 @@ use crate::types::{ClearableUpdateFlags, FrlConfig, LtpRequests, SourceTestConfi
 ///   an error corrupts the state machine: a zeroed [`LtpRequests`] reads as every lane
 ///   passing training.
 ///
-/// - **Polling cadence.** plumbob polls [`read_flt_ready`](Self::read_flt_ready) in
-///   LTS:2 and [`read_update_flags`](Self::read_update_flags) in LTS:3 and LTS:P in a
-///   tight loop bounded by the poll limits in `TrainingConfig`. The implementer controls
-///   how long each call takes and therefore how much wall time a poll represents; the
-///   default limits assume one poll every 2 ms. Sleeping or yielding inside these
-///   methods is the correct place to enforce that interval.
-///
-/// - **Stopping early.** The polled methods are also where a wall-clock deadline, a
-///   cancel flag or any other reason to stop belongs. Return one error of your own from a
-///   polled read, then let every later call through: training stops, LTS:L turns FRL off
-///   at both ends, and `train` returns
-///   [`TrainingError::Scdc`](crate::TrainingError::Scdc) with that error and
-///   `TmdsExit::Exited`. LTS:L's own `read_update_flags` is a single read, not a poll, but
-///   it is the same method, so never fail a read made after a
-///   [`write_frl_config`](Self::write_frl_config) with `HdmiForumFrl::NotSupported`
-///   (LTS:L's first SCDC write; a later write with an FRL rate starts training again): a
-///   deadline that passes while the attempt is already ending then lets it end with its
-///   own result. The exit is `TmdsExit::Skipped` with
-///   `TrainingConfig::exit_to_tmds_on_error` off, and `TmdsExit::HeldUnderTest` (the link
-///   left as it is) while the sink sets `FLT_no_timeout`.
+/// - **Stopping early.** Training is stopped with the trainer's cancel flag
+///   ([`FrlTrainer::with_cancel`](crate::FrlTrainer::with_cancel)), a wall-clock deadline
+///   included, not by failing a read. An error from any method ends the attempt as a bus
+///   failure does: [`TrainingError::Scdc`](crate::TrainingError::Scdc).
 pub trait ScdcClient {
-    /// Error type returned by SCDC operations.
-    type Error;
+    /// Error type returned by SCDC operations. Events carry its
+    /// [`kind`](hdmi_hal::ddc::DdcError::kind).
+    type Error: hdmi_hal::ddc::DdcError;
 
     /// Read `FLT_ready` (`Status_Flags_0` bit 6).
     fn read_flt_ready(&mut self) -> Result<bool, Self::Error>;

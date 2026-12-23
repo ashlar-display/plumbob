@@ -6,12 +6,14 @@
 //! Run with `cargo run` from this directory.
 
 use core::convert::Infallible;
+use core::time::Duration;
 use display_types::cea861::hdmi_forum::HdmiForumFrl;
 use hdmi_hal::phy::{EqParams, FrlOutput, FrlPhy, LaneEqParams, LanePatterns};
 use plumbob::{
-    ClearableUpdateFlags, FrlConfig, FrlTrainer, LtpReq, LtpRequests, ScdcClient, SourceTestConfig,
-    TrainingConfig, UpdateFlags,
+    ClearableUpdateFlags, Clock, Delay, FrlConfig, FrlTrainer, LtpReq, LtpRequests, ScdcClient,
+    SourceTestConfig, Timestamp, TrainingConfig, UpdateFlags,
 };
+use std::time::Instant;
 
 // --- SimSink ---------------------------------------------------------------------
 //
@@ -144,6 +146,26 @@ impl FrlPhy for SimPhy {
     }
 }
 
+// --- Time ------------------------------------------------------------------------
+
+/// The host's monotonic clock, counted from the program's start.
+struct StdClock(Instant);
+
+impl Clock for StdClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_micros(self.0.elapsed().as_micros() as u64)
+    }
+}
+
+/// A delay that sleeps the thread.
+struct Sleep;
+
+impl Delay for Sleep {
+    fn delay(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
 // --- main ------------------------------------------------------------------------
 
 fn main() {
@@ -156,7 +178,8 @@ fn main() {
     println!("FRL training simulation — rates {rates:?}");
     println!();
 
-    let mut trainer = FrlTrainer::new(SimSink::default(), SimPhy);
+    let clock = StdClock(Instant::now());
+    let mut trainer = FrlTrainer::new(SimSink::default(), SimPhy, clock, Sleep);
     let (result, trace) = trainer.train_traced(&rates, &config);
     let trained = result.expect("SimSink and SimPhy are infallible");
 

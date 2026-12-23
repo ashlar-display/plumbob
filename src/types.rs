@@ -317,7 +317,7 @@ impl ClearableUpdateFlags {
 /// source. Bits 0 and 4 are reserved.
 ///
 /// Mirrors culvert's `SourceTestConfig` field for field; plumbob records all six bits in
-/// [`TrainingEvent::SourceTestConfigRead`](crate::TrainingEvent::SourceTestConfigRead).
+/// [`TrainingEventKind::SourceTestConfigRead`](crate::TrainingEventKind::SourceTestConfigRead).
 /// plumbob acts on `flt_no_timeout`, and passes the three TxFFE bits to the PHY with
 /// every equalization (as [`TxFfeRestrictions`](crate::TxFfeRestrictions), re-sent when a
 /// `Source_Test_Update` seen in LTS:3 or LTS:P changes them). `frl_max` and
@@ -335,7 +335,7 @@ pub struct SourceTestConfig {
     /// Bit 3: use no TxFFE.
     pub txffe_no_ffe: bool,
     /// Bit 5: the source should not time out link training. plumbob then suspends the
-    /// LTS:2, LTS:3 and LTS:P poll limits (up to `no_timeout_poll_cap`).
+    /// LTS:2, LTS:3 and LTS:P time limits (up to `no_timeout_cap`).
     pub flt_no_timeout: bool,
     /// Bit 6: the source should use the maximum FRL rate with DSC. With `frl_max` also
     /// set, the Amlogic (citing the standard) and NVIDIA drivers act on neither; the
