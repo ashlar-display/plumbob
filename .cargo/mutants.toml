@@ -1,0 +1,9 @@
+# Mutants that no test can catch, excluded from mutation testing (cargo-mutants). Each entry
+# names its function and operator, with the reason no test can tell the mutant apart. What
+# the entries exclude is listed in mutants-excluded.txt.
+exclude_re = [
+    # At a 3-lane rate, `<=` reads lane 3's stored pattern, which is always `None`:
+    # `Lanes::apply` stores none for a lane not in use, and a rate change starts over with a
+    # new `Lanes`. The check stays: it guards what reaches the PHY.
+    'replace < with <= in Lanes::patterns$',
+]
