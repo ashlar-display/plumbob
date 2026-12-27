@@ -245,7 +245,18 @@ impl Lanes {
                     }
                 }
                 // 0x0 (and a 0xF on only some lanes) keeps the lane's pattern and level.
-                request => {
+                // Listed, not a catch-all: without its arm above, `Reserved` must not land
+                // here unnoticed.
+                request @ (LtpReq::None
+                | LtpReq::AllOnes
+                | LtpReq::AllZeros
+                | LtpReq::NyquistClock
+                | LtpReq::DdeCompliance
+                | LtpReq::Lfsr0
+                | LtpReq::Lfsr1
+                | LtpReq::Lfsr2
+                | LtpReq::Lfsr3
+                | LtpReq::RateChange) => {
                     if let Some(pattern) = request.pattern() {
                         self.patterns[lane] = Some(pattern);
                     }
